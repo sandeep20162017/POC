@@ -1,0 +1,363 @@
+ASP.NET core 10 app. I have PDF report generated using below controlller action. I want to use power bi dashboard
+where user can select MbNumber and itwill show nice BI using charts, kpi, cards etc for materials (Stock coded, parts, non stock coded parts, rebuilt parts, labour, total etc).
+sample PDF is attached herewith. CES schema is attached herewith.
+I want you to assist me 
+1. In gererating a new view SBCES.PowerBIMakevsBusyReport which will have all the measures and columns power  bi will use. Make sure colums have proper data sturcture. Clean up the data, example for null or black rplace with 0 (costs), so measure can use 
+used in report. Make sure to do proper cconvrsions (for addtional columns) based on ces schema table structure. This view wil be updated as database job every night. PowerBi will use
+this view
+2. Generate pbix file which will use this view and generate power bi dashboard (based on the sample pdf attached -MB999.pdf). I want dashboard where user can have filters. Suggest nice UI dahboard.
+I will provide database connection details
+
+
+Stored proc usedto populate PDF report
+        private async Task<IEnumerable<TotalCostInEstimates>> GetTotalCostInMakeVsBuyEstimatesWithDetails(string id, string gridType)
+        {
+            try
+            {
+                var result = new List<TotalCostInEstimates>();
+
+                // STEP 1: Make vs Buy header
+                var mb = await _dbConnection.QueryFirstOrDefaultAsync<dynamic>(
+                    @"SELECT
+                mb.MbPrefix,
+                mb.MbNumber,
+                mb.Keyword,
+                mb.Description,
+                mb.BusType,
+                mb.NumBusComp,
+                mb.VendorPartNum,
+                mb.BuyCode,
+                mb.RebuildCode,
+                mb.CoreCode,
+                mb.AnnualUsage,
+                mb.BenchNumber,
+                mb.SampleProvided,
+                mb.Recommendation,
+                mb.RemanCost,
+                mb.ExternalCost,
+                mb.BuyNewCost,
+                mb.InternalCost,
+                mb.CoreCost,
+                mb.SopNumber,
+                mb.JobNumber,
+                mb.DateOpened,
+                mb.Readmanualnewprice
+              FROM SBCES.MbList mb
+              WHERE mb.MbNumber = @Id",
+                    new { Id = id });
+
+                // STEP 1b: Buses / vehicle series (zero, one or many)
+                var seriesList = (await _dbConnection.QueryAsync<string>(
+                    @"SELECT lb.Description
+              FROM SBCES.MbListOfBuses mblb
+              INNER JOIN SBCES.ListOfBuses lb ON lb.ListId = mblb.ListId
+              WHERE mblb.MbNumber = @Id AND lb.Description IS NOT NULL
+              ORDER BY lb.Description",
+                    new { Id = id })).ToList();
+
+                // STEP 2: Material costs
+                var materialCosts = await _dbConnection.QueryFirstOrDefaultAsync<dynamic>(
+                    @"
+    WITH MaterialCosts AS (
+        SELECT 
+            TRY_CAST(SBCES.FinalCost(CAST(ISNULL(SUS.PercentUsage,'0') AS VARCHAR(20)), CAST(ISNULL(SUS.QtyReqd,'0') AS VARCHAR(20)), ISNULL(SCP.MmsNewCost, 0), 0) AS DECIMAL(18,2)) AS Cost,
+            'SC' AS Type
+        FROM SBCES.ScPartsUsed SUS
+        LEFT JOIN SBCES.StockCodedParts SCP ON SUS.MMSStockCode = SCP.MMSStockCode
+        WHERE SUS.LinkCode = @Id AND SUS.LinkType = 'MB' AND SUS.RebuiltPart = 'N'
+        UNION ALL
+        SELECT 
+            TRY_CAST(SBCES.FinalCost(CAST(ISNULL(SUS.PercentUsage,'0') AS VARCHAR(20)), CAST(ISNULL(SUS.QtyReqd,'0') AS VARCHAR(20)), ISNULL(SUS.MmsCost, 0), 0) AS DECIMAL(18,2)) AS Cost,
+            'RB' AS Type
+        FROM SBCES.ScPartsUsed SUS
+        LEFT JOIN SBCES.StockCodedParts SCP ON SUS.MMSStockCode = SCP.MMSStockCode
+        WHERE SUS.LinkCode = @Id AND SUS.LinkType = 'MB' AND SUS.RebuiltPart = 'Y'
+        UNION ALL
+        SELECT 
+            TRY_CAST(SBCES.FinalCost(CAST(ISNULL(NSUS.PercentUsage,'0') AS VARCHAR(20)), CAST(ISNULL(NSUS.QtyReqd,'0') AS VARCHAR(20)), ISNULL(NSUS.Cost, 0), 0) AS DECIMAL(18,2)) AS Cost,
+            'NSC' AS Type
+        FROM SBCES.NscPartsUsed NSUS 
+        WHERE NSUS.LinkCode = @Id AND NSUS.LinkType = 'MB'
+    )
+    SELECT 
+        ISNULL((SELECT SUM(Cost) FROM MaterialCosts WHERE Type = 'SC'), 0) AS SCPartsMaterialCost,
+        ISNULL((SELECT SUM(Cost) FROM MaterialCosts WHERE Type = 'RB'), 0) AS RBPartsMaterialCost,
+        ISNULL((SELECT SUM(Cost) FROM MaterialCosts WHERE Type = 'NSC'), 0) AS NSCSCPartsMaterialCost,
+        ISNULL((SELECT SUM(CoreCost) FROM SBCES.SCPartsUsed WHERE LinkCode = @Id AND LinkType = 'MB'), 0) AS CoreCost",
+                    new { Id = id });
+
+                // STEP 3: Labour costs
+                var labourCosts = await _dbConnection.QueryFirstOrDefaultAsync<dynamic>(
+                    @"
+                     DECLARE @NonProductiveAdj DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = 'NON_PRODUCTIVE_ADJUSTMENT'), '1'), ',', '.') AS DECIMAL(18,6));
+                DECLARE @Fringe DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = 'FRINGE'), '0'), ',', '.') AS DECIMAL(18,6));
+                DECLARE @Benefit DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = 'BENEFIT'), '0'), ',', '.') AS DECIMAL(18,6));
+                DECLARE @Overhead DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = 'OVERHEAD'), '0'), ',', '.') AS DECIMAL(18,6));
+                DECLARE @TaxRate DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = 'TAX_RATE'), '0'), ',', '.') AS DECIMAL(18,6));
+
+                WITH LabourData AS (
+                    SELECT
+                        -- Hours used for cost: TimeAddition, same as the Oracle package
+                        ISNULL(TRY_CAST(REPLACE(CAST(EL.TimeAddition AS VARCHAR(30)), ',', '.') AS DECIMAL(18,6)), 0) AS CostHrs,
+                        CAST(NULLIF(EL.Usage, '') AS DECIMAL(18,2)) AS UsagePercent,
+                        ISNULL((SELECT TOP 1 ES.RatePerHour FROM CES.SBCES.EmployeeSalaries ES
+                                WHERE ES.WageGroup = (SELECT TOP 1 EC.WageGroup FROM CES.SBCES.EmplClass EC
+                                                      WHERE EC.LabourDefn LIKE '%' + EL.LabourDefn + '%')), 0) AS RatePerHour,
+                        EL.LabourDefn
+                    FROM SBCES.EmployeeLabour EL
+                    WHERE EL.LinkNumber = @Id AND EL.TypeId = 'MB'
+                )
+
+                -- ACTIVE: Fringe and Benefit excluded (matches Oracle: Labour 101.04, Overhead 73.76)
+                SELECT
+                    ISNULL(SUM(CostHrs * UsagePercent / 100 * RatePerHour), 0) AS TotalLabourCost,
+                    CAST(0 AS DECIMAL(18,6)) AS FringeRate,
+                    CAST(0 AS DECIMAL(18,6)) AS BenefitRate,
+                    @Overhead AS OverheadRate,
+                    @TaxRate AS TaxRate
+                FROM LabourData
+
+                -- ALTERNATE: Fringe + Benefit included (uses FRINGE and BENEFIT from CESSETTINGS)
+                -- To use it, comment out the ACTIVE select above and uncomment this one.
+                -- SELECT
+                --     ISNULL(SUM(CostHrs * UsagePercent / 100 * RatePerHour), 0) AS TotalLabourCost,
+                --     @Fringe AS FringeRate,
+                --     @Benefit AS BenefitRate,
+                --     @Overhead AS OverheadRate,
+                --     @TaxRate AS TaxRate
+                -- FROM LabourData
+
+      ",
+                    new { Id = id });
+
+                // STEP 4: Labour tasks
+                var labourTasks = await _dbConnection.QueryAsync<LabourTaskSummary>(
+                    @" 
+                     WITH LabourData AS (
+                    SELECT
+                        EL.Task,
+                        EL.LabourDefn,
+                        EL.CostCentre AS CC,
+
+                        -- Required hours (H:MM) converted to decimal hours
+                        (CAST(ISNULL(LEFT(EL.HrsReqd, CHARINDEX(':', EL.HrsReqd) - 1), 0) AS DECIMAL(18,2)) +
+                         CAST(ISNULL(SUBSTRING(EL.HrsReqd, CHARINDEX(':', EL.HrsReqd) + 1, LEN(EL.HrsReqd)), 0) AS DECIMAL(18,2)) / 60) AS DecimalHrs,
+
+                        -- Wrench time: stored AdjHrs (H:MM) converted to decimal hours
+                        ISNULL(CASE WHEN CHARINDEX(':', EL.AdjHrs) > 0
+                             THEN TRY_CAST(LEFT(EL.AdjHrs, CHARINDEX(':', EL.AdjHrs) - 1) AS DECIMAL(18,6))
+                                + TRY_CAST(SUBSTRING(EL.AdjHrs, CHARINDEX(':', EL.AdjHrs) + 1, 10) AS DECIMAL(18,6)) / 60.0
+                             ELSE TRY_CAST(REPLACE(EL.AdjHrs, ',', '.') AS DECIMAL(18,6))
+                        END, 0) AS WrenchHrs,
+
+                        -- Hours used for cost: TimeAddition, same as Oracle
+                        ISNULL(TRY_CAST(REPLACE(CAST(EL.TimeAddition AS VARCHAR(30)), ',', '.') AS DECIMAL(18,6)), 0) AS CostHrs,
+
+                        CAST(NULLIF(EL.Usage, '') AS DECIMAL(18,2)) AS UsagePercent,
+                        ISNULL((SELECT TOP 1 ES.RatePerHour FROM CES.SBCES.EmployeeSalaries ES
+                                WHERE ES.WageGroup = (SELECT TOP 1 EC.WageGroup FROM CES.SBCES.EmplClass EC
+                                                      WHERE EC.LabourDefn LIKE '%' + EL.LabourDefn + '%')), 0) AS RatePerHour
+                    FROM SBCES.EmployeeLabour EL
+                    WHERE EL.LinkNumber = @Id AND EL.TypeId = 'MB'
+                )
+                SELECT
+                    ISNULL(Task, 'Unnamed Task') AS Task,
+                    ISNULL(LabourDefn, 'N/A') AS LabourDefinition,
+                    ISNULL(CC, '') AS CC,
+                    COUNT(*) AS Count,
+                    SUM(DecimalHrs) AS Hours,
+                    SUM(DecimalHrs * UsagePercent / 100) AS EffectiveHours,
+                    -- Wrench hours x Usage%, rounded to whole minutes, returned as decimal hours (numeric)
+                    CAST(ROUND(SUM(WrenchHrs * 60 * UsagePercent / 100), 0) / 60.0 AS DECIMAL(18,6)) AS AdjustedHours,
+                    AVG(RatePerHour) AS RatePerHour,
+                    SUM(CostHrs * UsagePercent / 100 * RatePerHour) AS TotalCost
+                FROM LabourData
+                GROUP BY Task, LabourDefn, CC
+                ORDER BY Task
+    ",
+                    new { Id = id });
+
+                // STEP 5: Stock parts (material lines)
+                var stockParts = await _dbConnection.QueryAsync<dynamic>(
+                    @"
+    SELECT 
+        'Stock' AS Type,
+        SUS.MMSStockCode AS StockCode,
+        SUS.CostCentre as CC,
+        ISNULL(SCP.DetailedDesc, 'N/A') AS Description,
+        SUS.QtyReqd AS Quantity,
+        ISNULL(SCP.MmsNewCost, 0) AS UnitCost,
+        SUS.PercentUsage,
+        TRY_CAST(SBCES.FinalCost(CAST(ISNULL(SUS.PercentUsage,'0') AS VARCHAR(20)), CAST(ISNULL(SUS.QtyReqd,'0') AS VARCHAR(20)), ISNULL(SCP.MmsNewCost, 0), 0) AS DECIMAL(18,2)) AS TotalCost,
+        '' AS Supplier
+    FROM SBCES.ScPartsUsed SUS
+    LEFT JOIN SBCES.StockCodedParts SCP ON SUS.MMSStockCode = SCP.MMSStockCode
+    WHERE SUS.LinkCode = @Id AND SUS.LinkType = 'MB' AND SUS.RebuiltPart = 'N'
+    ORDER BY SUS.MMSStockCode",
+                    new { Id = id });
+
+                // STEP 6: Rebuilt parts (material lines)
+                var rebuiltParts = await _dbConnection.QueryAsync<dynamic>(
+                    @"
+    SELECT 
+        'Rebuilt' AS Type,
+        SUS.MMSStockCode AS StockCode,
+        SUS.CostCentre as CC,
+        ISNULL(SCP.DetailedDesc, 'N/A') AS Description,
+        SUS.QtyReqd AS Quantity,
+        ISNULL(SUS.MmsCost, 0) AS UnitCost,
+        SUS.PercentUsage,
+        TRY_CAST(SBCES.FinalCost(CAST(ISNULL(SUS.PercentUsage,'0') AS VARCHAR(20)), CAST(ISNULL(SUS.QtyReqd,'0') AS VARCHAR(20)), ISNULL(SUS.MmsCost, 0), 0) AS DECIMAL(18,2)) AS TotalCost,
+        '' AS Supplier
+    FROM SBCES.ScPartsUsed SUS
+    LEFT JOIN SBCES.StockCodedParts SCP ON SUS.MMSStockCode = SCP.MMSStockCode
+    WHERE SUS.LinkCode = @Id AND SUS.LinkType = 'MB' AND SUS.RebuiltPart = 'Y'
+    ORDER BY SUS.MMSStockCode",
+                    new { Id = id });
+
+                // STEP 7: Non-stock parts (material lines)
+                var nonStockParts = await _dbConnection.QueryAsync<dynamic>(
+                    @"
+    SELECT 
+        'Non-Stock' AS Type,
+        NSUS.OrigSuppNum AS StockCode,
+        NSUS.CostCentre as CC,
+        ISNULL(NSUS.OrigSupplierName, 'N/A') AS Description,
+        NSUS.QtyReqd AS Quantity,
+        ISNULL(NSUS.Cost, 0) AS UnitCost,
+        NSUS.PercentUsage,
+        TRY_CAST(SBCES.FinalCost(CAST(ISNULL(NSUS.PercentUsage,'0') AS VARCHAR(20)), CAST(ISNULL(NSUS.QtyReqd,'0') AS VARCHAR(20)), ISNULL(NSUS.Cost, 0), 0) AS DECIMAL(18,2)) AS TotalCost,
+        ISNULL(NSUS.OrigSupplierName, '') AS Supplier
+    FROM SBCES.NscPartsUsed NSUS
+    WHERE NSUS.LinkCode = @Id AND NSUS.LinkType = 'MB'
+    ORDER BY NSUS.OrigSuppNum",
+                    new { Id = id });
+
+                // STEP 8: Build the result object
+                // (object) casts keep these calls statically bound 
+                DateTime? dateOpened = null;
+                if (mb != null)
+                {
+                    object rawDateOpened = mb.DateOpened;
+                    if (rawDateOpened is DateTime parsedDateOpened)
+                    {
+                        dateOpened = parsedDateOpened;
+                    }
+                }
+
+                var totalCost = new TotalCostInEstimates
+                {
+                    LinkCode = id,
+
+                    // Make vs Buy header (all strings, display only)
+                    MbPrefix = MbText((object)mb?.MbPrefix),
+                    MbNumber = MbText((object)mb?.MbNumber),
+                    Keyword = MbText((object)mb?.Keyword),
+                    Description = MbText((object)mb?.Description),
+                    BusType = MbText((object)mb?.BusType),
+                    NumBusComp = MbText((object)mb?.NumBusComp),
+                    VendorPartNum = MbText((object)mb?.VendorPartNum),
+                    BuyCode = MbText((object)mb?.BuyCode),
+                    RebuildCode = MbText((object)mb?.RebuildCode),
+                    CoreCode = MbText((object)mb?.CoreCode),
+                    AnnualUsage = MbText((object)mb?.AnnualUsage),
+                    BenchNumber = MbText((object)mb?.BenchNumber),
+                    SampleProvided = MbText((object)mb?.SampleProvided),
+                    Recommendation = MbText((object)mb?.Recommendation),
+                    RemanCost = MbText((object)mb?.RemanCost),
+                    ExternalCost = MbText((object)mb?.ExternalCost),
+                    BuyNewCost = MbText((object)mb?.BuyNewCost),
+                    InternalCost = MbText((object)mb?.InternalCost),
+                   // MbCoreCost = MbText((object)mb?.CoreCost),   // MbList.CoreCost 
+                    SopNumber = MbText((object)mb?.SopNumber),
+                    JobNumber = MbText((object)mb?.JobNumber),
+                    Readmanualnewprice = MbText((object)mb?.Readmanualnewprice),
+                    DateOpened = dateOpened,
+
+                    // Vehicle series: one or many
+                    VehicleSeriesList = seriesList,
+                    VehicleSeries = seriesList.Count > 0 ? string.Join(", ", seriesList) : "N/A",
+
+                    // Material costs
+                    SCPartsMaterialCost = Convert.ToDecimal(materialCosts?.SCPartsMaterialCost ?? 0),
+                    NSCSCPartsMaterialCost = Convert.ToDecimal(materialCosts?.NSCSCPartsMaterialCost ?? 0),
+                    RBPartsMaterialCost = Convert.ToDecimal(materialCosts?.RBPartsMaterialCost ?? 0),
+                    CoreCost = Convert.ToDecimal(materialCosts?.CoreCost ?? 0),
+
+                    // Material summary
+                    TotalStockPartsCount = stockParts.Count(),
+                    TotalNonStockPartsCount = nonStockParts.Count(),
+                    TotalRebuiltPartsCount = rebuiltParts.Count(),
+                };
+
+                // Material totals
+                var scPartsCost = totalCost.SCPartsMaterialCost;
+                var rbPartsCost = totalCost.RBPartsMaterialCost;
+                var nscPartsCost = totalCost.NSCSCPartsMaterialCost;
+                var materialTotalNoTax = scPartsCost + rbPartsCost + nscPartsCost;
+                var taxRate = Convert.ToDecimal(labourCosts?.TaxRate ?? 0);
+                var materialTax = (materialTotalNoTax * taxRate) / 100;
+                var materialTotalWithTax = materialTotalNoTax + materialTax;
+
+                totalCost.MaterialTotalCostNoTax = materialTotalNoTax;
+                totalCost.MaterialTotalTaxAmount = materialTax;
+                totalCost.MaterialTotalWithTax = materialTotalWithTax;
+
+                // Averages
+                totalCost.AverageStockPartCost = stockParts.Any() ? Convert.ToDecimal(stockParts.Average(p => (decimal?)p.UnitCost) ?? 0) : 0;
+                totalCost.AverageNonStockPartCost = nonStockParts.Any() ? Convert.ToDecimal(nonStockParts.Average(p => (decimal?)p.UnitCost) ?? 0) : 0;
+                totalCost.AverageRebuiltPartCost = rebuiltParts.Any() ? Convert.ToDecimal(rebuiltParts.Average(p => (decimal?)p.UnitCost) ?? 0) : 0;
+
+                // Labour costs (same formulas as Vehicle)
+                var totalLabourCost = Convert.ToDecimal(labourCosts?.TotalLabourCost ?? 0);
+                var fringeRate = Convert.ToDecimal(labourCosts?.FringeRate ?? 0);
+                var benefitRate = Convert.ToDecimal(labourCosts?.BenefitRate ?? 0);
+                var overheadRate = Convert.ToDecimal(labourCosts?.OverheadRate ?? 0);
+
+                var labourFringe = totalLabourCost * fringeRate;
+                var labourBenefits = (totalLabourCost + labourFringe) * benefitRate;
+                var blendedFringeBenefitPercent = totalLabourCost > 0 ? ((labourFringe + labourBenefits) / totalLabourCost) * 100 : 0;
+                var blendedFringeBenefitCost = labourFringe + labourBenefits;
+                var labourOverhead = totalLabourCost * overheadRate;
+                var finalLabourCost = totalLabourCost + labourFringe + labourBenefits + labourOverhead;
+
+                totalCost.TotalLabourCost = totalLabourCost;
+                totalCost.LabourFringe = labourFringe;
+                totalCost.LabourBenefits = labourBenefits;
+                totalCost.BlendedFringeBenefitPercent = blendedFringeBenefitPercent;
+                totalCost.BlendedFringeBenefitCost = blendedFringeBenefitCost;
+                totalCost.LabourOverhead = labourOverhead;
+                totalCost.FinalLabourCost = finalLabourCost;
+
+                // Labour hours summary
+                totalCost.LabourTasks = labourTasks.ToList();
+                totalCost.TotalLabourHours = labourTasks.Sum(t => t.Hours);
+                totalCost.TotalEffectiveHours = labourTasks.Sum(t => t.EffectiveHours);
+                totalCost.TotalAdjustedHours = labourTasks.Sum(t => t.AdjustedHours);
+
+                // Material lines
+                var materialLines = new List<MaterialLineItem>();
+                AddMaterialLines(materialLines, stockParts);
+                AddMaterialLines(materialLines, rebuiltParts);
+                AddMaterialLines(materialLines, nonStockParts);
+
+                totalCost.MaterialLines = materialLines
+                    .Where(m => m.TotalCost > 0)
+                    .OrderBy(m => m.Type)
+                    .ThenBy(m => m.StockCode)
+                    .ToList();
+
+                // Grand totals
+                totalCost.TotalWithoutTax = finalLabourCost + materialTotalNoTax;
+                totalCost.TotalWithTax = finalLabourCost + materialTotalWithTax;
+
+                result.Add(totalCost);
+                return result;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error in GetTotalCostInMakeVsBuyEstimatesWithDetails: {ex.Message}");
+                Console.WriteLine($"Stack Trace: {ex.StackTrace}");
+                throw;
+            }
+        }
