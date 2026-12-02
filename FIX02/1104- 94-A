@@ -39,6 +39,8 @@ oracledb.defaults.fetch_decimals = True
 # =========================================================
 # TABLE DEFINITIONS (explicit columns - no SELECT *)
 #   columns : list of (SqlServerColumn, OracleColumn), same order on both sides
+#             If a column does not exist in Oracle, put None (-> NULL) or a number
+#             (e.g. 0) instead of the Oracle column name, e.g. ("OemKitsTotal", None)
 #   IDENTITY columns (EmployeeLabour.Id, ScPartsUsed.Id, NscPartsUsed.Oid) are
 #   left out so SQL Server generates them.
 # =========================================================
@@ -75,7 +77,7 @@ ESTIMATE_TABLES = {
             ("TotalBusEstimateCost", "TOTAL_BUS_ESTIMATE_COST"),
             ("TotalTax",             "TOTAL_TAX"),
             ("TotalCostTax",         "TOTAL_COST_TAX"),
-            ("OemKitsTotal",         "OEM_KITS_TOTAL"),
+            ("OemKitsTotal",         0),          # not used in MS SQL - always 0
         ],
     },
 
@@ -346,10 +348,24 @@ def insert_sql_rows(sql_conn, table, rows, explicit_columns):
 # FETCH FROM ORACLE (explicit columns)
 # =========================================================
 
+def oracle_select_expr(oracle_col):
+    """
+    Oracle side of a column mapping:
+      "COLUMN_NAME" -> selected from Oracle
+      None          -> NULL   (column does not exist in Oracle)
+      0 / 12.5      -> fixed number
+    """
+    if oracle_col is None:
+        return "NULL"
+    if isinstance(oracle_col, (int, float)):
+        return str(oracle_col)
+    return str(oracle_col)
+
+
 def fetch_oracle_rows(oracle_conn, table):
     table_def = ESTIMATE_TABLES[table]
     oracle_table = table_def["oracle_table"]
-    oracle_cols = ", ".join(oc for (_, oc) in table_def["columns"])
+    oracle_cols = ", ".join(oracle_select_expr(oc) for (_, oc) in table_def["columns"])
 
     sql = f"SELECT {oracle_cols} FROM {oracle_table} WHERE {table_def['oracle_where']}"
     logger.info(f"Fetching Oracle rows: {sql}")
