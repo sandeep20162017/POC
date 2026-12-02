@@ -67,16 +67,17 @@ ESTIMATE_TABLES = {
             ("Transmission",         "TRANSMISSION"),
             ("Differential",         "DIFFERENTIAL"),
             ("Sopnumber",            "SOPNUMBER"),
-            # ---- estimate totals ----
-            ("LabourCost",           "LABOUR_COST"),
-            ("LabourOverheadAmount", "LABOUR_OVERHEAD_AMOUNT"),
-            ("LabourBenefits",       "LABOUR_BENEFITS"),
-            ("LabourFringe",         "LABOUR_FRINGE"),
-            ("LabourTotal",          "LABOUR_TOTAL"),
-            ("MaterialsTotal",       "MATERIALS_TOTAL"),
-            ("TotalBusEstimateCost", "TOTAL_BUS_ESTIMATE_COST"),
-            ("TotalTax",             "TOTAL_TAX"),
-            ("TotalCostTax",         "TOTAL_COST_TAX"),
+            # ---- estimate totals: NOT in Oracle VEHICLE_LIST ----
+            # None -> NULL in MS SQL (change to 0 if you prefer zeros)
+            ("LabourCost",           None),
+            ("LabourOverheadAmount", None),
+            ("LabourBenefits",       None),
+            ("LabourFringe",         None),
+            ("LabourTotal",          None),
+            ("MaterialsTotal",       None),
+            ("TotalBusEstimateCost", None),
+            ("TotalTax",             None),
+            ("TotalCostTax",         None),
             ("OemKitsTotal",         0),          # not used in MS SQL - always 0
         ],
     },
@@ -94,7 +95,7 @@ ESTIMATE_TABLES = {
             ("TypeId",         "TYPEID"),
             ("CostCentre",     "COSTCENTRE"),
             ("Task",           "TASK"),
-            ("LabourType",     "LABOUR_TYPE"),
+            ("LabourType",     "LABOUR_TYPE"),     # Oracle VARCHAR2(5) -> MS SQL INT (converted in build_labour_rows)
             ("[Usage]",        "USAGE"),
             ("HrsReqd",        "HRS_REQD"),
             ("AdjHrs",         "ADJ_HRS"),
@@ -128,6 +129,8 @@ ESTIMATE_TABLES = {
             ("RebuiltPart",      "REBUILT_PART"),
             ("LinkType",         "LINK_TYPE"),
             ("CoreCost",         "CORECOST"),
+            ("OrigSupNum",       "ORIG_SUP_NUM"),
+            ("OrigSupplierName", "ORIG_SUPPLIER_NAME"),
         ],
     },
 
@@ -397,6 +400,28 @@ def build_vehiclelist_rows(oracle_rows):
     return out
 
 
+def build_labour_rows(oracle_rows):
+    """Oracle LABOUR_TYPE is VARCHAR2(5); MS SQL LabourType is INT."""
+    cols = [sc for (sc, _) in ESTIMATE_TABLES["EmployeeLabour"]["columns"]]
+    idx = cols.index("LabourType")
+    out = []
+    for n, r in enumerate(oracle_rows):
+        row = list(r)
+        v = row[idx]
+        if v is not None:
+            s = str(v).strip()
+            if s == "":
+                row[idx] = None
+            else:
+                try:
+                    row[idx] = int(float(s))
+                except ValueError:
+                    # left as-is: the insert of this row will fail and everything is rolled back
+                    logger.error(f"EmployeeLabour row {n}: LABOUR_TYPE '{v}' is not a number")
+        out.append(tuple(row))
+    return out
+
+
 # =========================================================
 # VERIFY
 # =========================================================
@@ -482,6 +507,7 @@ def main():
             return
 
         data["VehicleList"] = build_vehiclelist_rows(data["VehicleList"])
+        data["EmployeeLabour"] = build_labour_rows(data["EmployeeLabour"])
 
         # ---- 2. delete this estimate's rows in SQL Server ----
         logger.info("=== DELETE PHASE (this estimate only) ===")
