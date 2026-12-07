@@ -1,0 +1,859 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Estimate cost settings - changes</title>
+<style>
+body{font-family:Segoe UI,Arial,sans-serif;margin:24px auto;max-width:1100px;color:#1b2430;line-height:1.45;padding:0 16px}
+h1{font-size:22px} h2{font-size:17px;margin-top:28px;border-bottom:1px solid #d6dde7;padding-bottom:4px} h3{font-size:14.5px;margin:0 0 4px 0;word-break:break-all}
+.chg{border:1px solid #d6dde7;border-radius:6px;padding:12px 14px;margin:14px 0;background:#fbfcfe}
+pre{background:#0f1720;color:#e6edf3;padding:10px 12px;border-radius:4px;overflow:auto;font:12px/1.45 Consolas,monospace;margin:4px 0 8px 0;white-space:pre}
+.lbl{font-size:12px;font-weight:600;color:#55657a;display:flex;align-items:center;gap:10px;margin-top:6px}
+button{font-size:12px;padding:2px 10px;border:1px solid #1f4e8c;background:#fff;color:#1f4e8c;border-radius:4px;cursor:pointer} button.ok{background:#166534;color:#fff;border-color:#166534}
+.op{font-size:12px;color:#55657a} .why{font-size:13px} .note{background:#fff7e6;border:1px solid #f2d49b;border-radius:6px;padding:8px 12px;margin:10px 0;font-size:13.5px}
+td,th{border:1px solid #d6dde7;padding:4px 8px;font-size:13px;text-align:left} table{border-collapse:collapse} li{margin:2px 0}
+</style></head><body>
+<h1>Estimate cost settings: include/exclude per estimate</h1>
+<div>MODE: AppData+Feature &nbsp;|&nbsp; Domains: Vehicle, MakeVsBuy, RebuiltPart &nbsp;|&nbsp; Source folder: Dev\CESDEV, schema Dev\CESDatabaseSchema.sql</div>
+<div class="note"><b>Not compiled or run.</b> No dotnet or SQL Server was available here. The anchors were checked against your files by script (<b>anchors verified 18/18</b>; the three NEW_FILE items have no anchor), the inline JavaScript passes <code>node --check</code>, and brace and parenthesis counts balance. Build and test on a dev copy of the database first.</div>
+<div class="note"><b>Correction to my earlier answer:</b> the live Total Cost tabs are <code>_VehicleTotalCostPdf</code>, <code>_MakeVsBuy_FullEstimateReportPdf</code> and <code>_RbPart_FullEstimateReportPdf</code> (Views\Shared), not <code>_TotalCost</code> / <code>_VehicleTotalCost</code>. In this code Vehicle and Make vs Buy hard-code Fringe and Benefit to 0, so those two default to OFF here and totals stay the same.</div>
+
+<h2>How it works</h2>
+<ul>
+<li>Each estimate row (VehicleList, MbList, RbMasterlist) gets 5 Include flags, 5 saved rates and a <code>CostSettingsVer</code> counter.</li>
+<li>Backfill saves today's Settings values on every existing estimate, so a later Super Admin change does not alter them. A trigger does the same for each new estimate.</li>
+<li>The three <code>WithDetails</code> queries read the effective values from <code>SBCES.fnEstimateCostSettings</code> (0 when excluded; non-productive adjustment falls back to 1). No call-site changes in C#.</li>
+<li>The panel above the report applies flags (Apply, or Cancel to revert unapplied ticks), then reloads the cost data. It re-checks on tab focus and every 60 seconds. If a Super Admin changed Settings, the panel marks the rate "changed" and "Use current rates" copies them onto the estimate. If someone else changed the estimate first, the save returns 409 and the latest values load.</li>
+</ul>
+<table><tr><th>Default flags</th><th>Tax</th><th>Fringe</th><th>Benefit</th><th>Overhead</th><th>NPA</th></tr>
+<tr><td>Vehicle, Make vs Buy</td><td>on</td><td>off</td><td>off</td><td>on</td><td>on</td></tr>
+<tr><td>Rebuilt Part</td><td>on</td><td>on</td><td>on</td><td>on</td><td>on</td></tr></table>
+
+<h2>Apply order</h2>
+<ol><li>Run CHANGE 1 on the database (backup first; run the PRE-CHECK, then each GO batch).</li><li>Apply the file changes (Model, Controller, Views) and build.</li><li>Check the post-check query returns 0/0/0, then test (below).</li></ol>
+<ol class="toc" style="columns:2;font-size:13px"><li><a href="#h1">1. Database - schema.sql  (run as EstimateCostSettings_Install.sql) <span class="op">NEW_FILE</span></a></li><li><a href="#h2">2. Model - EstimateCostSettingsModel.cs <span class="op">NEW_FILE</span></a></li><li><a href="#h3">3. Controller - TotalCostController.cs <span class="op">MODIFY</span></a></li><li><a href="#h4">4. Controller - TotalCostController.cs <span class="op">MODIFY</span></a></li><li><a href="#h5">5. Controller - TotalCostController.cs <span class="op">MODIFY</span></a></li><li><a href="#h6">6. Controller - TotalCostController.cs <span class="op">MODIFY</span></a></li><li><a href="#h7">7. Controller - TotalCostController.cs <span class="op">MODIFY</span></a></li><li><a href="#h8">8. Controller - TotalCostController.cs <span class="op">MODIFY</span></a></li><li><a href="#h9">9. Controller - TotalCostController.cs <span class="op">MODIFY</span></a></li><li><a href="#h10">10. Controller - TotalCostController.cs <span class="op">ADD_BEFORE</span></a></li><li><a href="#h11">11. View - _VehicleTotalCostPdf.cshtml <span class="op">ADD_BEFORE</span></a></li><li><a href="#h12">12. View - _MakeVsBuy_FullEstimateReportPdf.cshtml <span class="op">ADD_BEFORE</span></a></li><li><a href="#h13">13. View - _RbPart_FullEstimateReportPdf.cshtml <span class="op">ADD_BEFORE</span></a></li><li><a href="#h14">14. View - _EstimateSettings.cshtml <span class="op">NEW_FILE</span></a></li><li><a href="#h15">15. JavaScript - _VehicleTotalCostPdf.cshtml <span class="op">ADD_AFTER</span></a></li><li><a href="#h16">16. JavaScript - _MakeVsBuy_FullEstimateReportPdf.cshtml <span class="op">ADD_AFTER</span></a></li><li><a href="#h17">17. JavaScript - _RbPart_FullEstimateReportPdf.cshtml <span class="op">ADD_AFTER</span></a></li><li><a href="#h18">18. JavaScript - _VehicleTotalCostPdf.cshtml <span class="op">MODIFY</span></a></li><li><a href="#h19">19. JavaScript - _VehicleTotalCostPdf.cshtml <span class="op">ADD_AFTER</span></a></li><li><a href="#h20">20. JavaScript - _MakeVsBuy_FullEstimateReportPdf.cshtml <span class="op">MODIFY</span></a></li><li><a href="#h21">21. JavaScript - _MakeVsBuy_FullEstimateReportPdf.cshtml <span class="op">ADD_AFTER</span></a></li><li><a href="#h22">22. Database - EstimateCostSettings_Rollback.sql <span class="op">NEW_FILE</span></a></li></ol>
+<section class="chg" id="h1"><h3>CHANGE 1: Database - schema.sql  (run as EstimateCostSettings_Install.sql)</h3><div class="op">OP: <b>NEW_FILE</b></div><div class="lbl">CODE<button onclick="cp('c1',this)">Copy</button></div><pre id="c1">/* ============================================================================
+   EstimateCostSettings_Install.sql
+   Per-estimate include/exclude flags + saved rates for:
+     TAX_RATE, FRINGE, BENEFIT, OVERHEAD, NON_PRODUCTIVE_ADJUSTMENT
+   Tables : SBCES.VehicleList, SBCES.MbList, SBCES.RbMasterlist
+   Safe to deploy BEFORE the app change: the current app ignores the new columns.
+   Run each GO batch in order, against the CES database.
+   Defaults keep today&#x27;s totals unchanged:
+     Vehicle + Make vs Buy : Fringe and Benefit OFF (current fixed behaviour)
+     Rebuilt Part          : everything ON
+   ============================================================================ */
+
+/* ---- 0. PRE-CHECK (run first, expect 5 rows, review the values) ---------- */
+SELECT Parameter, Value
+FROM   SBCES.CesSettings
+WHERE  Parameter IN (&#x27;TAX_RATE&#x27;,&#x27;FRINGE&#x27;,&#x27;BENEFIT&#x27;,&#x27;OVERHEAD&#x27;,&#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27;);
+GO
+
+/* ---- 1. Current global rates (one row) ----------------------------------- */
+CREATE FUNCTION [SBCES].[fnGlobalCostRates]()
+RETURNS TABLE
+AS
+RETURN
+(
+    SELECT
+        COALESCE(MAX(CASE WHEN Parameter = &#x27;TAX_RATE&#x27;                  THEN TRY_CAST(REPLACE(Value, &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6)) END), 0) AS TaxRate,
+        COALESCE(MAX(CASE WHEN Parameter = &#x27;FRINGE&#x27;                    THEN TRY_CAST(REPLACE(Value, &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6)) END), 0) AS FringeRate,
+        COALESCE(MAX(CASE WHEN Parameter = &#x27;BENEFIT&#x27;                   THEN TRY_CAST(REPLACE(Value, &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6)) END), 0) AS BenefitRate,
+        COALESCE(MAX(CASE WHEN Parameter = &#x27;OVERHEAD&#x27;                  THEN TRY_CAST(REPLACE(Value, &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6)) END), 0) AS OverheadRate,
+        COALESCE(MAX(CASE WHEN Parameter = &#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27; THEN TRY_CAST(REPLACE(Value, &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6)) END), 1) AS NpaRate
+    FROM [SBCES].[CesSettings]
+    WHERE Parameter IN (&#x27;TAX_RATE&#x27;,&#x27;FRINGE&#x27;,&#x27;BENEFIT&#x27;,&#x27;OVERHEAD&#x27;,&#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27;)
+);
+GO
+
+/* ---- 2. New columns ------------------------------------------------------ */
+ALTER TABLE [SBCES].[VehicleList] ADD
+    [IncludeTax]        BIT NOT NULL CONSTRAINT [DF_VehicleList_IncludeTax]      DEFAULT (1),
+    [IncludeFringe]     BIT NOT NULL CONSTRAINT [DF_VehicleList_IncludeFringe]   DEFAULT (0),
+    [IncludeBenefit]    BIT NOT NULL CONSTRAINT [DF_VehicleList_IncludeBenefit]  DEFAULT (0),
+    [IncludeOverhead]   BIT NOT NULL CONSTRAINT [DF_VehicleList_IncludeOverhead] DEFAULT (1),
+    [IncludeNpa]        BIT NOT NULL CONSTRAINT [DF_VehicleList_IncludeNpa]      DEFAULT (1),
+    [SavedTaxRate]      DECIMAL(18,6) NULL,
+    [SavedFringeRate]   DECIMAL(18,6) NULL,
+    [SavedBenefitRate]  DECIMAL(18,6) NULL,
+    [SavedOverheadRate] DECIMAL(18,6) NULL,
+    [SavedNpaRate]      DECIMAL(18,6) NULL,
+    [CostSettingsVer]   INT NOT NULL CONSTRAINT [DF_VehicleList_CostSettingsVer] DEFAULT (0);
+GO
+
+ALTER TABLE [SBCES].[MbList] ADD
+    [IncludeTax]        BIT NOT NULL CONSTRAINT [DF_MbList_IncludeTax]      DEFAULT (1),
+    [IncludeFringe]     BIT NOT NULL CONSTRAINT [DF_MbList_IncludeFringe]   DEFAULT (0),
+    [IncludeBenefit]    BIT NOT NULL CONSTRAINT [DF_MbList_IncludeBenefit]  DEFAULT (0),
+    [IncludeOverhead]   BIT NOT NULL CONSTRAINT [DF_MbList_IncludeOverhead] DEFAULT (1),
+    [IncludeNpa]        BIT NOT NULL CONSTRAINT [DF_MbList_IncludeNpa]      DEFAULT (1),
+    [SavedTaxRate]      DECIMAL(18,6) NULL,
+    [SavedFringeRate]   DECIMAL(18,6) NULL,
+    [SavedBenefitRate]  DECIMAL(18,6) NULL,
+    [SavedOverheadRate] DECIMAL(18,6) NULL,
+    [SavedNpaRate]      DECIMAL(18,6) NULL,
+    [CostSettingsVer]   INT NOT NULL CONSTRAINT [DF_MbList_CostSettingsVer] DEFAULT (0);
+GO
+
+ALTER TABLE [SBCES].[RbMasterlist] ADD
+    [IncludeTax]        BIT NOT NULL CONSTRAINT [DF_RbMasterlist_IncludeTax]      DEFAULT (1),
+    [IncludeFringe]     BIT NOT NULL CONSTRAINT [DF_RbMasterlist_IncludeFringe]   DEFAULT (1),
+    [IncludeBenefit]    BIT NOT NULL CONSTRAINT [DF_RbMasterlist_IncludeBenefit]  DEFAULT (1),
+    [IncludeOverhead]   BIT NOT NULL CONSTRAINT [DF_RbMasterlist_IncludeOverhead] DEFAULT (1),
+    [IncludeNpa]        BIT NOT NULL CONSTRAINT [DF_RbMasterlist_IncludeNpa]      DEFAULT (1),
+    [SavedTaxRate]      DECIMAL(18,6) NULL,
+    [SavedFringeRate]   DECIMAL(18,6) NULL,
+    [SavedBenefitRate]  DECIMAL(18,6) NULL,
+    [SavedOverheadRate] DECIMAL(18,6) NULL,
+    [SavedNpaRate]      DECIMAL(18,6) NULL,
+    [CostSettingsVer]   INT NOT NULL CONSTRAINT [DF_RbMasterlist_CostSettingsVer] DEFAULT (0);
+GO
+
+/* ---- 3. Backfill: freeze every existing estimate at today&#x27;s rates -------- */
+UPDATE v
+SET    v.SavedTaxRate = g.TaxRate, v.SavedFringeRate = g.FringeRate, v.SavedBenefitRate = g.BenefitRate,
+       v.SavedOverheadRate = g.OverheadRate, v.SavedNpaRate = g.NpaRate
+FROM   [SBCES].[VehicleList] v CROSS JOIN [SBCES].[fnGlobalCostRates]() g
+WHERE  v.SavedTaxRate IS NULL;
+GO
+UPDATE m
+SET    m.SavedTaxRate = g.TaxRate, m.SavedFringeRate = g.FringeRate, m.SavedBenefitRate = g.BenefitRate,
+       m.SavedOverheadRate = g.OverheadRate, m.SavedNpaRate = g.NpaRate
+FROM   [SBCES].[MbList] m CROSS JOIN [SBCES].[fnGlobalCostRates]() g
+WHERE  m.SavedTaxRate IS NULL;
+GO
+UPDATE r
+SET    r.SavedTaxRate = g.TaxRate, r.SavedFringeRate = g.FringeRate, r.SavedBenefitRate = g.BenefitRate,
+       r.SavedOverheadRate = g.OverheadRate, r.SavedNpaRate = g.NpaRate
+FROM   [SBCES].[RbMasterlist] r CROSS JOIN [SBCES].[fnGlobalCostRates]() g
+WHERE  r.SavedTaxRate IS NULL;
+GO
+
+/* ---- 4. Triggers: a NEW estimate saves the rates current at creation ------ */
+CREATE TRIGGER [SBCES].[TR_VehicleList_SnapshotCostRates]
+ON [SBCES].[VehicleList]
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    UPDATE v
+    SET    v.SavedTaxRate      = COALESCE(v.SavedTaxRate,      g.TaxRate),
+           v.SavedFringeRate   = COALESCE(v.SavedFringeRate,   g.FringeRate),
+           v.SavedBenefitRate  = COALESCE(v.SavedBenefitRate,  g.BenefitRate),
+           v.SavedOverheadRate = COALESCE(v.SavedOverheadRate, g.OverheadRate),
+           v.SavedNpaRate      = COALESCE(v.SavedNpaRate,      g.NpaRate)
+    FROM   [SBCES].[VehicleList] v
+           INNER JOIN inserted i ON i.VehicleListId = v.VehicleListId
+           CROSS JOIN [SBCES].[fnGlobalCostRates]() g;
+END
+GO
+
+CREATE TRIGGER [SBCES].[TR_MbList_SnapshotCostRates]
+ON [SBCES].[MbList]
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    UPDATE m
+    SET    m.SavedTaxRate      = COALESCE(m.SavedTaxRate,      g.TaxRate),
+           m.SavedFringeRate   = COALESCE(m.SavedFringeRate,   g.FringeRate),
+           m.SavedBenefitRate  = COALESCE(m.SavedBenefitRate,  g.BenefitRate),
+           m.SavedOverheadRate = COALESCE(m.SavedOverheadRate, g.OverheadRate),
+           m.SavedNpaRate      = COALESCE(m.SavedNpaRate,      g.NpaRate)
+    FROM   [SBCES].[MbList] m
+           INNER JOIN inserted i ON i.MbNumber = m.MbNumber
+           CROSS JOIN [SBCES].[fnGlobalCostRates]() g;
+END
+GO
+
+CREATE TRIGGER [SBCES].[TR_RbMasterlist_SnapshotCostRates]
+ON [SBCES].[RbMasterlist]
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    UPDATE r
+    SET    r.SavedTaxRate      = COALESCE(r.SavedTaxRate,      g.TaxRate),
+           r.SavedFringeRate   = COALESCE(r.SavedFringeRate,   g.FringeRate),
+           r.SavedBenefitRate  = COALESCE(r.SavedBenefitRate,  g.BenefitRate),
+           r.SavedOverheadRate = COALESCE(r.SavedOverheadRate, g.OverheadRate),
+           r.SavedNpaRate      = COALESCE(r.SavedNpaRate,      g.NpaRate)
+    FROM   [SBCES].[RbMasterlist] r
+           INNER JOIN inserted i ON i.RbMasterlistId = r.RbMasterlistId
+           CROSS JOIN [SBCES].[fnGlobalCostRates]() g;
+END
+GO
+
+/* ---- 5. One function the app uses for the effective values ---------------
+   @EstimateType : &#x27;BUS&#x27; (Vehicle) | &#x27;MB&#x27; (Make vs Buy) | &#x27;RB&#x27; (Rebuilt Part)
+   @EstimateKey  : VehicleListId   | MbNumber           | RebuiltStockNum
+   Eff* columns = value the calculation must use (0 when excluded; the
+   non-productive adjustment is a divisor, so it falls back to 1).          */
+CREATE FUNCTION [SBCES].[fnEstimateCostSettings]
+(
+    @EstimateType VARCHAR(10),
+    @EstimateKey  VARCHAR(30)
+)
+RETURNS TABLE
+AS
+RETURN
+(
+    WITH e AS
+    (
+        SELECT IncludeTax, IncludeFringe, IncludeBenefit, IncludeOverhead, IncludeNpa,
+               SavedTaxRate, SavedFringeRate, SavedBenefitRate, SavedOverheadRate, SavedNpaRate, CostSettingsVer
+        FROM   [SBCES].[VehicleList]
+        WHERE  @EstimateType = &#x27;BUS&#x27; AND VehicleListId = TRY_CAST(@EstimateKey AS INT)
+        UNION ALL
+        SELECT IncludeTax, IncludeFringe, IncludeBenefit, IncludeOverhead, IncludeNpa,
+               SavedTaxRate, SavedFringeRate, SavedBenefitRate, SavedOverheadRate, SavedNpaRate, CostSettingsVer
+        FROM   [SBCES].[MbList]
+        WHERE  @EstimateType = &#x27;MB&#x27; AND MbNumber = @EstimateKey
+        UNION ALL
+        SELECT IncludeTax, IncludeFringe, IncludeBenefit, IncludeOverhead, IncludeNpa,
+               SavedTaxRate, SavedFringeRate, SavedBenefitRate, SavedOverheadRate, SavedNpaRate, CostSettingsVer
+        FROM   [SBCES].[RbMasterlist]
+        WHERE  @EstimateType = &#x27;RB&#x27; AND RebuiltStockNum = @EstimateKey
+    ),
+    s AS
+    (
+        SELECT
+            CAST(COALESCE(e.IncludeTax, 1) AS BIT)                                                   AS IncludeTax,
+            CAST(COALESCE(e.IncludeFringe,  CASE WHEN @EstimateType = &#x27;RB&#x27; THEN 1 ELSE 0 END) AS BIT) AS IncludeFringe,
+            CAST(COALESCE(e.IncludeBenefit, CASE WHEN @EstimateType = &#x27;RB&#x27; THEN 1 ELSE 0 END) AS BIT) AS IncludeBenefit,
+            CAST(COALESCE(e.IncludeOverhead, 1) AS BIT)                                              AS IncludeOverhead,
+            CAST(COALESCE(e.IncludeNpa, 1) AS BIT)                                                   AS IncludeNpa,
+            COALESCE(e.SavedTaxRate,      g.TaxRate)      AS SavedTaxRate,
+            COALESCE(e.SavedFringeRate,   g.FringeRate)   AS SavedFringeRate,
+            COALESCE(e.SavedBenefitRate,  g.BenefitRate)  AS SavedBenefitRate,
+            COALESCE(e.SavedOverheadRate, g.OverheadRate) AS SavedOverheadRate,
+            COALESCE(e.SavedNpaRate,      g.NpaRate)      AS SavedNpaRate,
+            g.TaxRate      AS CurTaxRate,
+            g.FringeRate   AS CurFringeRate,
+            g.BenefitRate  AS CurBenefitRate,
+            g.OverheadRate AS CurOverheadRate,
+            g.NpaRate      AS CurNpaRate,
+            COALESCE(e.CostSettingsVer, 0) AS Ver
+        FROM   [SBCES].[fnGlobalCostRates]() g
+               LEFT JOIN e ON 1 = 1
+    )
+    SELECT s.*,
+        CASE WHEN s.IncludeTax      = 1 THEN s.SavedTaxRate      ELSE 0 END AS EffTaxRate,
+        CASE WHEN s.IncludeFringe   = 1 THEN s.SavedFringeRate   ELSE 0 END AS EffFringeRate,
+        CASE WHEN s.IncludeBenefit  = 1 THEN s.SavedBenefitRate  ELSE 0 END AS EffBenefitRate,
+        CASE WHEN s.IncludeOverhead = 1 THEN s.SavedOverheadRate ELSE 0 END AS EffOverheadRate,
+        CASE WHEN s.IncludeNpa = 1 AND s.SavedNpaRate &gt; 0 THEN s.SavedNpaRate ELSE 1 END AS EffNpa
+    FROM s
+);
+GO
+
+/* ---- 6. POST-CHECK (expect 0 / 0 / 0) ------------------------------------ */
+SELECT (SELECT COUNT(*) FROM SBCES.VehicleList  WHERE SavedTaxRate IS NULL) AS VehicleListNull,
+       (SELECT COUNT(*) FROM SBCES.MbList       WHERE SavedTaxRate IS NULL) AS MbListNull,
+       (SELECT COUNT(*) FROM SBCES.RbMasterlist WHERE SavedTaxRate IS NULL) AS RbMasterlistNull;
+-- Spot check one estimate of each type:
+-- SELECT * FROM SBCES.fnEstimateCostSettings(&#x27;BUS&#x27;, &#x27;&lt;VehicleListId&gt;&#x27;);
+-- SELECT * FROM SBCES.fnEstimateCostSettings(&#x27;MB&#x27;,  &#x27;&lt;MbNumber&gt;&#x27;);
+-- SELECT * FROM SBCES.fnEstimateCostSettings(&#x27;RB&#x27;,  &#x27;&lt;RebuiltStockNum&gt;&#x27;);
+GO
+</pre><div class="why">WHY: Functions, columns, backfill, triggers. Safe before the app deploy: the current app ignores the new columns.</div></section><section class="chg" id="h2"><h3>CHANGE 2: Model - CESDEV\Models\Parts\EstimateCostSettingsModel.cs</h3><div class="op">OP: <b>NEW_FILE</b></div><div class="lbl">CODE<button onclick="cp('c2',this)">Copy</button></div><pre id="c2">namespace BCES.Models.Parts
+{
+    /// &lt;summary&gt;
+    /// Per-estimate cost settings (include/exclude flags, saved rates, current global rates).
+    /// Columns come from SBCES.fnEstimateCostSettings.
+    /// &lt;/summary&gt;
+    public class EstimateCostSettingsModel
+    {
+        public string Id { get; set; }
+        public string GridType { get; set; }
+
+        // Include / exclude flags
+        public bool IncludeTax { get; set; }
+        public bool IncludeFringe { get; set; }
+        public bool IncludeBenefit { get; set; }
+        public bool IncludeOverhead { get; set; }
+        public bool IncludeNpa { get; set; }
+
+        // Rates saved on this estimate
+        public decimal SavedTaxRate { get; set; }
+        public decimal SavedFringeRate { get; set; }
+        public decimal SavedBenefitRate { get; set; }
+        public decimal SavedOverheadRate { get; set; }
+        public decimal SavedNpaRate { get; set; }
+
+        // Current global rates (Administration &gt; Change Settings)
+        public decimal CurTaxRate { get; set; }
+        public decimal CurFringeRate { get; set; }
+        public decimal CurBenefitRate { get; set; }
+        public decimal CurOverheadRate { get; set; }
+        public decimal CurNpaRate { get; set; }
+
+        // Concurrency token for the settings of this estimate
+        public int Ver { get; set; }
+
+        // Set by the controller
+        public bool CanEdit { get; set; }
+        public bool NpaApplies { get; set; }
+    }
+
+    /// &lt;summary&gt;Posted by the Total Cost tab when saving or refreshing the settings.&lt;/summary&gt;
+    public class SaveEstimateCostSettingsRequest
+    {
+        public string Id { get; set; }
+        public string GridType { get; set; }
+        public bool IncludeTax { get; set; }
+        public bool IncludeFringe { get; set; }
+        public bool IncludeBenefit { get; set; }
+        public bool IncludeOverhead { get; set; }
+        public bool IncludeNpa { get; set; }
+        public int Ver { get; set; }
+    }
+}
+</pre><div class="why">WHY: Read model + save request for the per-estimate settings</div></section><section class="chg" id="h3"><h3>CHANGE 3: Controller - CESDEV\Controllers\Parts\TotalCostController.cs</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 142<button onclick="cp('a3',this)">Copy</button></div><pre id="a3">                ///
+                // STEP 3: Labour costs
+                var labourCosts = await _dbConnection.QueryFirstOrDefaultAsync&lt;dynamic&gt;(
+                    @&quot;
+                     DECLARE @NonProductiveAdj DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27;), &#x27;1&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @Fringe DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;FRINGE&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @Benefit DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;BENEFIT&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @Overhead DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;OVERHEAD&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @TaxRate DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;TAX_RATE&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));</pre><div class="lbl">CODE<button onclick="cp('c3',this)">Copy</button></div><pre id="c3">                ///
+                // STEP 3: Labour costs
+                var labourCosts = await _dbConnection.QueryFirstOrDefaultAsync&lt;dynamic&gt;(
+                    @&quot;
+                     DECLARE @NonProductiveAdj DECIMAL(18,6), @Fringe DECIMAL(18,6), @Benefit DECIMAL(18,6), @Overhead DECIMAL(18,6), @TaxRate DECIMAL(18,6);
+                     -- Effective values for THIS estimate (include flags + saved rates): SBCES.fnEstimateCostSettings
+                     SELECT @NonProductiveAdj = EffNpa, @Fringe = EffFringeRate, @Benefit = EffBenefitRate, @Overhead = EffOverheadRate, @TaxRate = EffTaxRate
+                     FROM SBCES.fnEstimateCostSettings(&#x27;BUS&#x27;, @Id);</pre><div class="why">WHY: Vehicle: read tax/fringe/benefit/overhead/NPA for this estimate instead of the global settings</div></section><section class="chg" id="h4"><h3>CHANGE 4: Controller - CESDEV\Controllers\Parts\TotalCostController.cs</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 162<button onclick="cp('a4',this)">Copy</button></div><pre id="a4">                    WHERE EL.LinkNumber = @Id AND EL.TypeId = &#x27;BUS&#x27;
+                )
+
+                -- ACTIVE: Fringe and Benefit excluded (matches Oracle: Labour 101.04, Overhead 73.76)
+                SELECT
+                    ISNULL(SUM(CostHrs * UsagePercent / 100 * RatePerHour), 0) AS TotalLabourCost,
+                    CAST(0 AS DECIMAL(18,6)) AS FringeRate,
+                    CAST(0 AS DECIMAL(18,6)) AS BenefitRate,</pre><div class="lbl">CODE<button onclick="cp('c4',this)">Copy</button></div><pre id="c4">                    WHERE EL.LinkNumber = @Id AND EL.TypeId = &#x27;BUS&#x27;
+                )
+
+                -- ACTIVE: Fringe and Benefit excluded (matches Oracle: Labour 101.04, Overhead 73.76)
+                SELECT
+                    ISNULL(SUM(CostHrs * UsagePercent / 100 * RatePerHour), 0) AS TotalLabourCost,
+                    @Fringe AS FringeRate,
+                    @Benefit AS BenefitRate,</pre><div class="why">WHY: Vehicle: Fringe/Benefit now follow the estimate flags (default OFF = same totals as today)</div></section><section class="chg" id="h5"><h3>CHANGE 5: Controller - CESDEV\Controllers\Parts\TotalCostController.cs</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 190<button onclick="cp('a5',this)">Copy</button></div><pre id="a5">                DECLARE @NonProductiveAdj DECIMAL(18,6) = ISNULL(NULLIF(TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27;), &#x27;1&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6)), 0), 1);</pre><div class="lbl">CODE<button onclick="cp('c5',this)">Copy</button></div><pre id="c5">                DECLARE @NonProductiveAdj DECIMAL(18,6) = (SELECT EffNpa FROM SBCES.fnEstimateCostSettings(&#x27;BUS&#x27;, @Id));</pre><div class="why">WHY: Vehicle labour tasks: per-estimate non-productive adjustment</div></section><section class="chg" id="h6"><h3>CHANGE 6: Controller - CESDEV\Controllers\Parts\TotalCostController.cs</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 515<button onclick="cp('a6',this)">Copy</button></div><pre id="a6">                    new { Id = id });
+
+                // STEP 3: Labour costs
+                var labourCosts = await _dbConnection.QueryFirstOrDefaultAsync&lt;dynamic&gt;(
+                    @&quot;
+                     DECLARE @NonProductiveAdj DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27;), &#x27;1&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @Fringe DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;FRINGE&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @Benefit DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;BENEFIT&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @Overhead DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;OVERHEAD&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @TaxRate DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;TAX_RATE&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));</pre><div class="lbl">CODE<button onclick="cp('c6',this)">Copy</button></div><pre id="c6">                    new { Id = id });
+
+                // STEP 3: Labour costs
+                var labourCosts = await _dbConnection.QueryFirstOrDefaultAsync&lt;dynamic&gt;(
+                    @&quot;
+                     DECLARE @NonProductiveAdj DECIMAL(18,6), @Fringe DECIMAL(18,6), @Benefit DECIMAL(18,6), @Overhead DECIMAL(18,6), @TaxRate DECIMAL(18,6);
+                     -- Effective values for THIS estimate (include flags + saved rates): SBCES.fnEstimateCostSettings
+                     SELECT @NonProductiveAdj = EffNpa, @Fringe = EffFringeRate, @Benefit = EffBenefitRate, @Overhead = EffOverheadRate, @TaxRate = EffTaxRate
+                     FROM SBCES.fnEstimateCostSettings(&#x27;MB&#x27;, @Id);</pre><div class="why">WHY: Make vs Buy: per-estimate rates and flags</div></section><section class="chg" id="h7"><h3>CHANGE 7: Controller - CESDEV\Controllers\Parts\TotalCostController.cs</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 536<button onclick="cp('a7',this)">Copy</button></div><pre id="a7">                    WHERE EL.LinkNumber = @Id AND EL.TypeId = &#x27;MB&#x27;
+                )
+
+                -- ACTIVE: Fringe and Benefit excluded (matches Oracle: Labour 101.04, Overhead 73.76)
+                SELECT
+                    ISNULL(SUM(CostHrs * UsagePercent / 100 * RatePerHour), 0) AS TotalLabourCost,
+                    CAST(0 AS DECIMAL(18,6)) AS FringeRate,
+                    CAST(0 AS DECIMAL(18,6)) AS BenefitRate,</pre><div class="lbl">CODE<button onclick="cp('c7',this)">Copy</button></div><pre id="c7">                    WHERE EL.LinkNumber = @Id AND EL.TypeId = &#x27;MB&#x27;
+                )
+
+                -- ACTIVE: Fringe and Benefit excluded (matches Oracle: Labour 101.04, Overhead 73.76)
+                SELECT
+                    ISNULL(SUM(CostHrs * UsagePercent / 100 * RatePerHour), 0) AS TotalLabourCost,
+                    @Fringe AS FringeRate,
+                    @Benefit AS BenefitRate,</pre><div class="why">WHY: Make vs Buy: Fringe/Benefit follow the estimate flags (default OFF = same totals as today)</div></section><section class="chg" id="h8"><h3>CHANGE 8: Controller - CESDEV\Controllers\Parts\TotalCostController.cs</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 892<button onclick="cp('a8',this)">Copy</button></div><pre id="a8">            DECLARE @NonProductiveAdj DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27;), &#x27;1&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+            DECLARE @Fringe DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;FRINGE&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+            DECLARE @Benefit DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;BENEFIT&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+            DECLARE @Overhead DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;OVERHEAD&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+            DECLARE @TaxRate DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;TAX_RATE&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));</pre><div class="lbl">CODE<button onclick="cp('c8',this)">Copy</button></div><pre id="c8">            DECLARE @NonProductiveAdj DECIMAL(18,6), @Fringe DECIMAL(18,6), @Benefit DECIMAL(18,6), @Overhead DECIMAL(18,6), @TaxRate DECIMAL(18,6);
+            -- Effective values for THIS estimate (include flags + saved rates): SBCES.fnEstimateCostSettings
+            SELECT @NonProductiveAdj = EffNpa, @Fringe = EffFringeRate, @Benefit = EffBenefitRate, @Overhead = EffOverheadRate, @TaxRate = EffTaxRate
+            FROM SBCES.fnEstimateCostSettings(&#x27;RB&#x27;, @Id);</pre><div class="why">WHY: Rebuilt Part: per-estimate rates and flags (@Id is the RebuiltStockNum here)</div></section><section class="chg" id="h9"><h3>CHANGE 9: Controller - CESDEV\Controllers\Parts\TotalCostController.cs</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 923<button onclick="cp('a9',this)">Copy</button></div><pre id="a9">                var labourTasks = await _dbConnection.QueryAsync&lt;LabourTaskSummary&gt;(
+                    @&quot;
+            DECLARE @NonProductiveAdj DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27;), &#x27;1&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));</pre><div class="lbl">CODE<button onclick="cp('c9',this)">Copy</button></div><pre id="c9">                var labourTasks = await _dbConnection.QueryAsync&lt;LabourTaskSummary&gt;(
+                    @&quot;
+            DECLARE @NonProductiveAdj DECIMAL(18,6) = (SELECT EffNpa FROM SBCES.fnEstimateCostSettings(&#x27;RB&#x27;, @Id));</pre><div class="why">WHY: Rebuilt labour tasks: per-estimate non-productive adjustment</div></section><section class="chg" id="h10"><h3>CHANGE 10: Controller - CESDEV\Controllers\Parts\TotalCostController.cs</h3><div class="op">OP: <b>ADD_BEFORE</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 2069<button onclick="cp('a10',this)">Copy</button></div><pre id="a10">        //////////////////////////////////////////////////
+        ///
+        /// &lt;summary&gt;
+        /// View a specific report type</pre><div class="lbl">CODE<button onclick="cp('c10',this)">Copy</button></div><pre id="c10">        // ===================== Per-estimate cost settings =====================
+        private static readonly System.Text.RegularExpressions.Regex EstimateIdRegex =
+            new System.Text.RegularExpressions.Regex(@&quot;\A[A-Za-z0-9_-]{1,64}\z&quot;, System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        // Same roles that can edit Labour Details (1, 2, 3). Role 4 is read only.
+        private bool CanEditEstimateSettings()
+        {
+            int roleId = ViewBag.RoleId is int r ? r : 0;
+            return roleId == 1 || roleId == 2 || roleId == 3;
+        }
+
+        // Maps the grid type to the estimate type, table and key used by the settings columns.
+        // Table and column names come from this fixed list, never from the request.
+        private async Task&lt;(string Kind, string Key, string Table, string KeyColumn, object KeyValue)?&gt; ResolveEstimateSettingsTargetAsync(string id, string gridType)
+        {
+            if (string.IsNullOrEmpty(id) || !EstimateIdRegex.IsMatch(id))
+            {
+                return null;
+            }
+
+            if (gridType == &quot;VehicleGrid&quot;)
+            {
+                if (!int.TryParse(id, out var vehicleListId)) return null;
+                return (&quot;BUS&quot;, id, &quot;VehicleList&quot;, &quot;VehicleListId&quot;, (object)vehicleListId);
+            }
+
+            if (gridType == &quot;MakeVsBuyGrid&quot;)
+            {
+                return (&quot;MB&quot;, id, &quot;MbList&quot;, &quot;MbNumber&quot;, (object)id);
+            }
+
+            if (gridType == &quot;RebuiltGrid&quot;)
+            {
+                if (!int.TryParse(id, out var rbMasterlistId)) return null;
+                var stockNum = await _dbConnection.QueryFirstOrDefaultAsync&lt;string&gt;(
+                    &quot;SELECT RebuiltStockNum FROM SBCES.RbMasterlist WHERE RbMasterlistId = @Id&quot;,
+                    new { Id = rbMasterlistId });
+                if (string.IsNullOrEmpty(stockNum)) return null;
+                return (&quot;RB&quot;, stockNum, &quot;RbMasterlist&quot;, &quot;RbMasterlistId&quot;, (object)rbMasterlistId);
+            }
+
+            return null; // archived grids and unknown types are not supported
+        }
+
+        private async Task&lt;EstimateCostSettingsModel&gt; LoadEstimateCostSettingsAsync(string kind, string key)
+        {
+            return await _dbConnection.QueryFirstOrDefaultAsync&lt;EstimateCostSettingsModel&gt;(
+                &quot;SELECT * FROM SBCES.fnEstimateCostSettings(@Kind, @Key)&quot;,
+                new { Kind = kind, Key = key });
+        }
+
+        [HttpGet]
+        public async Task&lt;IActionResult&gt; GetEstimateSettings([FromQuery] string id, [FromQuery] string gridType)
+        {
+            try
+            {
+                var target = await ResolveEstimateSettingsTargetAsync(id, gridType);
+                if (target == null)
+                {
+                    return BadRequest(&quot;Invalid estimate.&quot;);
+                }
+
+                var model = await LoadEstimateCostSettingsAsync(target.Value.Kind, target.Value.Key);
+                if (model == null)
+                {
+                    return NotFound();
+                }
+
+                model.Id = id;
+                model.GridType = gridType;
+                model.CanEdit = CanEditEstimateSettings();
+                model.NpaApplies = target.Value.Kind != &quot;MB&quot;; // Make vs Buy cost does not use the adjustment
+                return Json(model);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($&quot;Error in GetEstimateSettings: {ex.Message}&quot;);
+                return StatusCode(500, &quot;An error occurred while loading the estimate settings.&quot;);
+            }
+        }
+
+        [HttpPost]
+        public async Task&lt;IActionResult&gt; SaveEstimateSettings([FromForm] SaveEstimateCostSettingsRequest req)
+        {
+            try
+            {
+                if (req == null) return BadRequest(&quot;Invalid request.&quot;);
+                if (!CanEditEstimateSettings())
+                {
+                    return StatusCode(403, &quot;You do not have permission to change the estimate settings.&quot;);
+                }
+
+                var target = await ResolveEstimateSettingsTargetAsync(req.Id, req.GridType);
+                if (target == null)
+                {
+                    return BadRequest(&quot;Invalid estimate.&quot;);
+                }
+
+                string sql = &quot;UPDATE SBCES.&quot; + target.Value.Table +
+                             &quot; SET IncludeTax = @IncludeTax, IncludeFringe = @IncludeFringe, IncludeBenefit = @IncludeBenefit,&quot; +
+                             &quot; IncludeOverhead = @IncludeOverhead, IncludeNpa = @IncludeNpa, CostSettingsVer = CostSettingsVer + 1&quot; +
+                             &quot; WHERE &quot; + target.Value.KeyColumn + &quot; = @KeyValue AND CostSettingsVer = @Ver&quot;;
+
+                int rows = await _dbConnection.ExecuteAsync(sql, new
+                {
+                    req.IncludeTax,
+                    req.IncludeFringe,
+                    req.IncludeBenefit,
+                    req.IncludeOverhead,
+                    req.IncludeNpa,
+                    KeyValue = target.Value.KeyValue,
+                    req.Ver
+                });
+
+                if (rows == 0)
+                {
+                    return StatusCode(409, &quot;These settings were changed by someone else. The latest values have been loaded.&quot;);
+                }
+
+                return Json(new { success = true });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($&quot;Error in SaveEstimateSettings: {ex.Message}&quot;);
+                return StatusCode(500, &quot;An error occurred while saving the estimate settings.&quot;);
+            }
+        }
+
+        // Copies the CURRENT global rates onto this estimate (include/exclude flags are not changed).
+        [HttpPost]
+        public async Task&lt;IActionResult&gt; RefreshEstimateSettingsRates([FromForm] SaveEstimateCostSettingsRequest req)
+        {
+            try
+            {
+                if (req == null) return BadRequest(&quot;Invalid request.&quot;);
+                if (!CanEditEstimateSettings())
+                {
+                    return StatusCode(403, &quot;You do not have permission to change the estimate settings.&quot;);
+                }
+
+                var target = await ResolveEstimateSettingsTargetAsync(req.Id, req.GridType);
+                if (target == null)
+                {
+                    return BadRequest(&quot;Invalid estimate.&quot;);
+                }
+
+                var current = await LoadEstimateCostSettingsAsync(target.Value.Kind, target.Value.Key);
+                if (current == null)
+                {
+                    return NotFound();
+                }
+
+                string sql = &quot;UPDATE SBCES.&quot; + target.Value.Table +
+                             &quot; SET SavedTaxRate = @CurTaxRate, SavedFringeRate = @CurFringeRate, SavedBenefitRate = @CurBenefitRate,&quot; +
+                             &quot; SavedOverheadRate = @CurOverheadRate, SavedNpaRate = @CurNpaRate, CostSettingsVer = CostSettingsVer + 1&quot; +
+                             &quot; WHERE &quot; + target.Value.KeyColumn + &quot; = @KeyValue AND CostSettingsVer = @Ver&quot;;
+
+                int rows = await _dbConnection.ExecuteAsync(sql, new
+                {
+                    current.CurTaxRate,
+                    current.CurFringeRate,
+                    current.CurBenefitRate,
+                    current.CurOverheadRate,
+                    current.CurNpaRate,
+                    KeyValue = target.Value.KeyValue,
+                    req.Ver
+                });
+
+                if (rows == 0)
+                {
+                    return StatusCode(409, &quot;These settings were changed by someone else. The latest values have been loaded.&quot;);
+                }
+
+                return Json(new { success = true });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($&quot;Error in RefreshEstimateSettingsRates: {ex.Message}&quot;);
+                return StatusCode(500, &quot;An error occurred while refreshing the estimate rates.&quot;);
+            }
+        }
+</pre><div class="why">WHY: Three actions: GetEstimateSettings (GET), SaveEstimateSettings (POST), RefreshEstimateSettingsRates (POST)</div></section><section class="chg" id="h11"><h3>CHANGE 11: View - CESDEV\Views\Shared\_VehicleTotalCostPdf.cshtml</h3><div class="op">OP: <b>ADD_BEFORE</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 549<button onclick="cp('a11',this)">Copy</button></div><pre id="a11">&lt;div class=&quot;report-container&quot; id=&quot;reportContainer&quot; style=&quot;display:none;&quot;&gt;
+    &lt;div id=&quot;pages&quot;&gt;&lt;/div&gt;
+&lt;/div&gt;</pre><div class="lbl">CODE<button onclick="cp('c11',this)">Copy</button></div><pre id="c11">@await Html.PartialAsync(&quot;_EstimateSettings&quot;)
+</pre><div class="why">WHY: Settings panel above the report</div></section><section class="chg" id="h12"><h3>CHANGE 12: View - CESDEV\Views\Shared\_MakeVsBuy_FullEstimateReportPdf.cshtml</h3><div class="op">OP: <b>ADD_BEFORE</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 578<button onclick="cp('a12',this)">Copy</button></div><pre id="a12">&lt;div class=&quot;report-container&quot; id=&quot;reportContainer&quot; style=&quot;display:none;&quot;&gt;
+    &lt;div id=&quot;pages&quot;&gt;&lt;/div&gt;
+&lt;/div&gt;</pre><div class="lbl">CODE<button onclick="cp('c12',this)">Copy</button></div><pre id="c12">@await Html.PartialAsync(&quot;_EstimateSettings&quot;)
+</pre><div class="why">WHY: Settings panel above the report</div></section><section class="chg" id="h13"><h3>CHANGE 13: View - CESDEV\Views\Shared\_RbPart_FullEstimateReportPdf.cshtml</h3><div class="op">OP: <b>ADD_BEFORE</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 557<button onclick="cp('a13',this)">Copy</button></div><pre id="a13">&lt;div class=&quot;report-container&quot; id=&quot;reportContainer&quot; style=&quot;display:none;&quot;&gt;
+    &lt;div id=&quot;pages&quot;&gt;&lt;/div&gt;
+&lt;/div&gt;</pre><div class="lbl">CODE<button onclick="cp('c13',this)">Copy</button></div><pre id="c13">@await Html.PartialAsync(&quot;_EstimateSettings&quot;)
+</pre><div class="why">WHY: Settings panel above the report</div></section><section class="chg" id="h14"><h3>CHANGE 14: View - CESDEV\Views\Shared\_EstimateSettings.cshtml</h3><div class="op">OP: <b>NEW_FILE</b></div><div class="lbl">CODE<button onclick="cp('c14',this)">Copy</button></div><pre id="c14">@* Per-estimate cost settings panel. Used by the Total Cost Estimate tabs (Vehicle, Make vs Buy, Rebuilt Part).
+   Needs ViewBag.PartNum and ViewBag.GridType, and a global fetchTotalCostData() on the parent view. *@
+&lt;style&gt;
+    #ecsPanel { border: 1px solid #c9d3e0; border-radius: 6px; background: #f7f9fc; margin: 0 0 12px 0; font-family: inherit; }
+    #ecsPanel .ecs-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; cursor: pointer; font-weight: 600; }
+    #ecsPanel .ecs-body { padding: 4px 12px 12px 12px; border-top: 1px solid #dde4ee; }
+    #ecsPanel table { border-collapse: collapse; width: 100%; max-width: 640px; }
+    #ecsPanel th, #ecsPanel td { padding: 5px 8px; text-align: left; font-size: 13px; }
+    #ecsPanel th { color: #55657a; font-weight: 600; border-bottom: 1px solid #dde4ee; }
+    #ecsPanel .ecs-diff { color: #b45309; font-weight: 600; }
+    #ecsPanel .ecs-msg { margin-top: 8px; font-size: 13px; }
+    #ecsPanel .ecs-msg.ok { color: #166534; }
+    #ecsPanel .ecs-msg.warn { color: #b45309; }
+    #ecsPanel .ecs-msg.err { color: #b91c1c; }
+    #ecsPanel .ecs-btn { padding: 5px 14px; margin-right: 8px; border: 1px solid #1f4e8c; background: #1f4e8c; color: #fff; border-radius: 4px; cursor: pointer; }
+    #ecsPanel .ecs-btn.sec { background: #fff; color: #1f4e8c; }
+    #ecsPanel .ecs-btn[disabled] { opacity: .5; cursor: default; }
+    @@media print { #ecsPanel { display: none !important; } }
+&lt;/style&gt;
+
+&lt;div id=&quot;ecsPanel&quot; style=&quot;display:none;&quot;&gt;
+    &lt;div class=&quot;ecs-head&quot; id=&quot;ecsHead&quot;&gt;
+        &lt;span&gt;Cost settings for this estimate &lt;small id=&quot;ecsSummary&quot; style=&quot;font-weight:400;color:#55657a;&quot;&gt;&lt;/small&gt;&lt;/span&gt;
+        &lt;span id=&quot;ecsToggle&quot;&gt;&amp;#9660;&lt;/span&gt;
+    &lt;/div&gt;
+    &lt;div class=&quot;ecs-body&quot; id=&quot;ecsBody&quot; style=&quot;display:none;&quot;&gt;
+        &lt;table&gt;
+            &lt;thead&gt;
+                &lt;tr&gt;&lt;th style=&quot;width:70px;&quot;&gt;Include&lt;/th&gt;&lt;th&gt;Setting&lt;/th&gt;&lt;th&gt;Rate on this estimate&lt;/th&gt;&lt;th&gt;Rate in Settings now&lt;/th&gt;&lt;/tr&gt;
+            &lt;/thead&gt;
+            &lt;tbody id=&quot;ecsRows&quot;&gt;&lt;/tbody&gt;
+        &lt;/table&gt;
+        &lt;div style=&quot;margin-top:10px;&quot;&gt;
+            &lt;button type=&quot;button&quot; class=&quot;ecs-btn&quot; id=&quot;ecsSave&quot;&gt;Apply&lt;/button&gt;
+            &lt;button type=&quot;button&quot; class=&quot;ecs-btn sec&quot; id=&quot;ecsCancel&quot;&gt;Cancel&lt;/button&gt;
+            &lt;button type=&quot;button&quot; class=&quot;ecs-btn sec&quot; id=&quot;ecsUseCurrent&quot;&gt;Use current rates&lt;/button&gt;
+        &lt;/div&gt;
+        &lt;div class=&quot;ecs-msg&quot; id=&quot;ecsMsg&quot;&gt;&lt;/div&gt;
+    &lt;/div&gt;
+&lt;/div&gt;
+
+&lt;script type=&quot;text/javascript&quot;&gt;
+    (function () {
+        var estId    = &#x27;@ViewBag.PartNum&#x27;;
+        var estGrid  = &#x27;@ViewBag.GridType&#x27;;
+        var getUrl   = &#x27;@Url.Action(&quot;GetEstimateSettings&quot;, &quot;TotalCost&quot;)&#x27;;
+        var saveUrl  = &#x27;@Url.Action(&quot;SaveEstimateSettings&quot;, &quot;TotalCost&quot;)&#x27;;
+        var rateUrl  = &#x27;@Url.Action(&quot;RefreshEstimateSettingsRates&quot;, &quot;TotalCost&quot;)&#x27;;
+
+        // key, label, flag, saved rate, current rate
+        var ROWS = [
+            { k: &#x27;Tax&#x27;,      label: &#x27;Tax rate (material)&#x27;,               inc: &#x27;IncludeTax&#x27;,      sv: &#x27;SavedTaxRate&#x27;,      cur: &#x27;CurTaxRate&#x27; },
+            { k: &#x27;Fringe&#x27;,   label: &#x27;Fringe&#x27;,                            inc: &#x27;IncludeFringe&#x27;,   sv: &#x27;SavedFringeRate&#x27;,   cur: &#x27;CurFringeRate&#x27; },
+            { k: &#x27;Benefit&#x27;,  label: &#x27;Benefit&#x27;,                           inc: &#x27;IncludeBenefit&#x27;,  sv: &#x27;SavedBenefitRate&#x27;,  cur: &#x27;CurBenefitRate&#x27; },
+            { k: &#x27;Overhead&#x27;, label: &#x27;Overhead&#x27;,                          inc: &#x27;IncludeOverhead&#x27;, sv: &#x27;SavedOverheadRate&#x27;, cur: &#x27;CurOverheadRate&#x27; },
+            { k: &#x27;Npa&#x27;,      label: &#x27;Non-productive adjustment&#x27;,         inc: &#x27;IncludeNpa&#x27;,      sv: &#x27;SavedNpaRate&#x27;,      cur: &#x27;CurNpaRate&#x27; }
+        ];
+
+        var state = null;
+        var busy = false;
+
+        function fmt(v) {
+            var n = Number(v);
+            return isNaN(n) ? &#x27;&#x27; : String(parseFloat(n.toFixed(6)));
+        }
+
+        function setMsg(text, cls) {
+            $(&#x27;#ecsMsg&#x27;).attr(&#x27;class&#x27;, &#x27;ecs-msg &#x27; + (cls || &#x27;&#x27;)).text(text || &#x27;&#x27;);
+        }
+
+        function rateDiffers(s, row) {
+            return Number(s[row.sv]) !== Number(s[row.cur]);
+        }
+
+        function summaryText(s) {
+            var off = [];
+            ROWS.forEach(function (r) {
+                if (r.k === &#x27;Npa&#x27; &amp;&amp; !s.NpaApplies) return;
+                if (!s[r.inc]) off.push(r.k);
+            });
+            var txt = off.length ? &#x27; - excluded: &#x27; + off.join(&#x27;, &#x27;) : &#x27; - all included&#x27;;
+            var stale = ROWS.some(function (r) { return (r.k !== &#x27;Npa&#x27; || s.NpaApplies) &amp;&amp; rateDiffers(s, r); });
+            if (stale) txt += &#x27; - rates differ from Settings&#x27;;
+            return txt;
+        }
+
+        function renderPanel(s) {
+            state = s;
+            var $rows = $(&#x27;#ecsRows&#x27;).empty();
+            ROWS.forEach(function (r) {
+                if (r.k === &#x27;Npa&#x27; &amp;&amp; !s.NpaApplies) return;
+                var differs = rateDiffers(s, r);
+                var $tr = $(&#x27;&lt;tr/&gt;&#x27;);
+                var $cb = $(&#x27;&lt;input type=&quot;checkbox&quot;/&gt;&#x27;).attr(&#x27;data-key&#x27;, r.inc).prop(&#x27;checked&#x27;, !!s[r.inc]).prop(&#x27;disabled&#x27;, !s.CanEdit);
+                $(&#x27;&lt;td/&gt;&#x27;).append($cb).appendTo($tr);
+                $(&#x27;&lt;td/&gt;&#x27;).text(r.label).appendTo($tr);
+                $(&#x27;&lt;td/&gt;&#x27;).text(fmt(s[r.sv])).appendTo($tr);
+                $(&#x27;&lt;td/&gt;&#x27;).toggleClass(&#x27;ecs-diff&#x27;, differs).text(fmt(s[r.cur]) + (differs ? &#x27;  (changed)&#x27; : &#x27;&#x27;)).appendTo($tr);
+                $rows.append($tr);
+            });
+            $(&#x27;#ecsUseCurrent&#x27;).prop(&#x27;disabled&#x27;, !s.CanEdit);
+            updateDirty();
+            $(&#x27;#ecsSummary&#x27;).text(summaryText(s));
+            $(&#x27;#ecsPanel&#x27;).show();
+            if (typeof window.ecsAnnotate === &#x27;function&#x27;) window.ecsAnnotate();
+        }
+
+        // Apply / Cancel are enabled only while a checkbox differs from the saved value.
+        function isDirty() {
+            if (!state || !state.CanEdit) return false;
+            return ROWS.some(function (r) {
+                var $c = $(&#x27;#ecsRows input[data-key=&quot;&#x27; + r.inc + &#x27;&quot;]&#x27;);
+                return $c.length &amp;&amp; $c.is(&#x27;:checked&#x27;) !== !!state[r.inc];
+            });
+        }
+
+        function updateDirty() {
+            var d = isDirty();
+            $(&#x27;#ecsSave, #ecsCancel&#x27;).prop(&#x27;disabled&#x27;, !d);
+            if (d) setMsg(&#x27;Changes not applied yet.&#x27;, &#x27;warn&#x27;);
+        }
+
+        function collect() {
+            var p = { Id: estId, GridType: estGrid, Ver: state ? state.Ver : 0 };
+            ROWS.forEach(function (r) {
+                var $c = $(&#x27;#ecsRows input[data-key=&quot;&#x27; + r.inc + &#x27;&quot;]&#x27;);
+                p[r.inc] = $c.length ? $c.is(&#x27;:checked&#x27;) : !!(state &amp;&amp; state[r.inc]);
+            });
+            return p;
+        }
+
+        function reloadReport() {
+            if (typeof window.fetchTotalCostData === &#x27;function&#x27;) window.fetchTotalCostData();
+        }
+
+        function load(afterConflict) {
+            $.ajax({ url: getUrl, type: &#x27;GET&#x27;, dataType: &#x27;json&#x27;, cache: false, data: { id: estId, gridType: estGrid } })
+                .done(function (s) {
+                    if (isDirty() &amp;&amp; state.Ver === s.Ver) return; // keep unapplied ticks
+                    var changed = state &amp;&amp; (state.Ver !== s.Ver ||
+                        ROWS.some(function (r) { return Number(state[r.sv]) !== Number(s[r.sv]); }));
+                    renderPanel(s);
+                    if (changed &amp;&amp; !afterConflict) {
+                        setMsg(&#x27;Settings for this estimate changed. The cost data was refreshed.&#x27;, &#x27;warn&#x27;);
+                        reloadReport();
+                    }
+                })
+                .fail(function () { $(&#x27;#ecsPanel&#x27;).hide(); });
+        }
+
+        function post(url, okText) {
+            if (busy || !state) return;
+            busy = true;
+            setMsg(&#x27;Applying...&#x27;, &#x27;&#x27;);
+            $.ajax({ url: url, type: &#x27;POST&#x27;, dataType: &#x27;json&#x27;, data: collect() })
+                .done(function () {
+                    busy = false;
+                    state = null; // next load is the new baseline, not an external change
+                    $.ajax({ url: getUrl, type: &#x27;GET&#x27;, dataType: &#x27;json&#x27;, cache: false, data: { id: estId, gridType: estGrid } })
+                        .done(function (s) { renderPanel(s); setMsg(okText, &#x27;ok&#x27;); reloadReport(); });
+                })
+                .fail(function (xhr) {
+                    busy = false;
+                    if (xhr.status === 409) {
+                        setMsg(xhr.responseText || &#x27;These settings were changed by someone else. The latest values have been loaded.&#x27;, &#x27;err&#x27;);
+                        load(true);
+                    } else if (xhr.status === 403) {
+                        setMsg(&#x27;You do not have permission to change these settings.&#x27;, &#x27;err&#x27;);
+                    } else {
+                        setMsg(&#x27;Could not apply the settings. Please try again.&#x27;, &#x27;err&#x27;);
+                    }
+                });
+        }
+
+        // Marks lines of the printed report whose setting is excluded. Safe to call repeatedly.
+        window.ecsAnnotate = function () {
+            if (!state) return;
+            var excl = function (label) {
+                var t = $.trim(label).toLowerCase();
+                if (t.indexOf(&#x27;labour overhead&#x27;) === 0) return !state.IncludeOverhead;
+                if (t.indexOf(&#x27;fringe&#x27;) === 0)          return !state.IncludeFringe &amp;&amp; !state.IncludeBenefit;
+                if (t.indexOf(&#x27;tax total&#x27;) === 0 || t.indexOf(&#x27;total tax&#x27;) === 0) return !state.IncludeTax;
+                return false;
+            };
+            $(&#x27;#pages .line .a&#x27;).each(function () {
+                var $a = $(this);
+                if ($a.find(&#x27;.ecs-excl&#x27;).length) return;
+                if (excl($a.text())) $a.append(&#x27; &lt;small class=&quot;ecs-excl&quot;&gt;(excluded)&lt;/small&gt;&#x27;);
+            });
+        };
+
+        $(&#x27;#ecsHead&#x27;).off(&#x27;click.ecs&#x27;).on(&#x27;click.ecs&#x27;, function () {
+            var $b = $(&#x27;#ecsBody&#x27;);
+            $b.toggle();
+            $(&#x27;#ecsToggle&#x27;).html($b.is(&#x27;:visible&#x27;) ? &#x27;&amp;#9650;&#x27; : &#x27;&amp;#9660;&#x27;);
+        });
+        $(&#x27;#ecsSave&#x27;).off(&#x27;click.ecs&#x27;).on(&#x27;click.ecs&#x27;, function () { post(saveUrl, &#x27;Applied. Cost data refreshed.&#x27;); });
+        $(&#x27;#ecsRows&#x27;).off(&#x27;change.ecs&#x27;).on(&#x27;change.ecs&#x27;, &#x27;input[type=checkbox]&#x27;, function () {
+            updateDirty();
+            if (!isDirty()) setMsg(&#x27;&#x27;, &#x27;&#x27;);
+        });
+        $(&#x27;#ecsCancel&#x27;).off(&#x27;click.ecs&#x27;).on(&#x27;click.ecs&#x27;, function () {
+            if (state) { renderPanel(state); setMsg(&#x27;&#x27;, &#x27;&#x27;); }
+        });
+        $(&#x27;#ecsUseCurrent&#x27;).off(&#x27;click.ecs&#x27;).on(&#x27;click.ecs&#x27;, function () {
+            if (window.confirm(&#x27;Copy the current Settings rates onto this estimate? The estimate totals will change.&#x27;)) {
+                post(rateUrl, &#x27;Current rates applied. Cost data refreshed.&#x27;);
+            }
+        });
+
+        // Pick up changes made by a Super Admin or another user: on return to the tab and once a minute.
+        $(document).off(&#x27;visibilitychange.ecs&#x27;).on(&#x27;visibilitychange.ecs&#x27;, function () {
+            if (!document.hidden &amp;&amp; !busy) load(false);
+        });
+        if (window.__ecsTimer) window.clearInterval(window.__ecsTimer);
+        window.__ecsTimer = window.setInterval(function () {
+            if (!document.hidden &amp;&amp; !busy &amp;&amp; $(&#x27;#ecsPanel&#x27;).length) load(false);
+        }, 60000);
+
+        load(true);
+    })();
+&lt;/script&gt;
+</pre><div class="why">WHY: Panel + CSS + inline JavaScript</div></section><section class="chg" id="h15"><h3>CHANGE 15: JavaScript - CESDEV\Views\Shared\_VehicleTotalCostPdf.cshtml</h3><div class="op">OP: <b>ADD_AFTER</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 925<button onclick="cp('a15',this)">Copy</button></div><pre id="a15">        $(&#x27;#pages&#x27;).html(out);</pre><div class="lbl">CODE<button onclick="cp('c15',this)">Copy</button></div><pre id="c15">        if (window.ecsAnnotate) { window.ecsAnnotate(); }</pre><div class="why">WHY: Marks excluded lines in the printed report after each render</div></section><section class="chg" id="h16"><h3>CHANGE 16: JavaScript - CESDEV\Views\Shared\_MakeVsBuy_FullEstimateReportPdf.cshtml</h3><div class="op">OP: <b>ADD_AFTER</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 972<button onclick="cp('a16',this)">Copy</button></div><pre id="a16">        $(&#x27;#pages&#x27;).html(out);</pre><div class="lbl">CODE<button onclick="cp('c16',this)">Copy</button></div><pre id="c16">        if (window.ecsAnnotate) { window.ecsAnnotate(); }</pre><div class="why">WHY: Marks excluded lines in the printed report after each render</div></section><section class="chg" id="h17"><h3>CHANGE 17: JavaScript - CESDEV\Views\Shared\_RbPart_FullEstimateReportPdf.cshtml</h3><div class="op">OP: <b>ADD_AFTER</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 953<button onclick="cp('a17',this)">Copy</button></div><pre id="a17">    $(&#x27;#pages&#x27;).html(out);</pre><div class="lbl">CODE<button onclick="cp('c17',this)">Copy</button></div><pre id="c17">    if (window.ecsAnnotate) { window.ecsAnnotate(); }</pre><div class="why">WHY: Marks excluded lines in the printed report after each render</div></section><section class="chg" id="h18"><h3>CHANGE 18: JavaScript - CESDEV\Views\Shared\_VehicleTotalCostPdf.cshtml</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 812<button onclick="cp('a18',this)">Copy</button></div><pre id="a18">        var labourTotal = labourAll - overhead;</pre><div class="lbl">CODE<button onclick="cp('c18',this)">Copy</button></div><pre id="c18">        var fringeBen = num(d.BlendedFringeBenefitCost);   // 0 unless Fringe/Benefit are included for this estimate
+        var labourTotal = labourAll - overhead - fringeBen;</pre><div class="why">WHY: Keep Labour Total unchanged when Fringe/Benefit are switched on</div></section><section class="chg" id="h19"><h3>CHANGE 19: JavaScript - CESDEV\Views\Shared\_VehicleTotalCostPdf.cshtml</h3><div class="op">OP: <b>ADD_AFTER</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 838<button onclick="cp('a19',this)">Copy</button></div><pre id="a19">                 &#x27;&lt;div class=&quot;line&quot;&gt;&lt;span class=&quot;a&quot;&gt;Labour Total &lt;small&gt;(Incl. Non Productive Adj.):&lt;/small&gt;&lt;/span&gt;&lt;span class=&quot;n&quot;&gt;&#x27; + money(labourTotal) + &#x27;&lt;/span&gt;&lt;/div&gt;&#x27; +</pre><div class="lbl">CODE<button onclick="cp('c19',this)">Copy</button></div><pre id="c19">                 (fringeBen ? &#x27;&lt;div class=&quot;line&quot;&gt;&lt;span class=&quot;a&quot;&gt;Fringe &amp;amp; Benefits&lt;/span&gt;&lt;span class=&quot;n&quot;&gt;&#x27; + money(fringeBen) + &#x27;&lt;/span&gt;&lt;/div&gt;&#x27; : &#x27;&#x27;) +</pre><div class="why">WHY: Shows a Fringe &amp; Benefits line only when it is non-zero</div></section><section class="chg" id="h20"><h3>CHANGE 20: JavaScript - CESDEV\Views\Shared\_MakeVsBuy_FullEstimateReportPdf.cshtml</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 864<button onclick="cp('a20',this)">Copy</button></div><pre id="a20">        var labourTotal = labourAll - overhead;</pre><div class="lbl">CODE<button onclick="cp('c20',this)">Copy</button></div><pre id="c20">        var fringeBen = num(d.BlendedFringeBenefitCost);   // 0 unless Fringe/Benefit are included for this estimate
+        var labourTotal = labourAll - overhead - fringeBen;</pre><div class="why">WHY: Keep Labour Total unchanged when Fringe/Benefit are switched on</div></section><section class="chg" id="h21"><h3>CHANGE 21: JavaScript - CESDEV\Views\Shared\_MakeVsBuy_FullEstimateReportPdf.cshtml</h3><div class="op">OP: <b>ADD_AFTER</b></div><div class="lbl">ANCHOR (verbatim) - starts at line (original file) 889<button onclick="cp('a21',this)">Copy</button></div><pre id="a21">               &#x27;&lt;div class=&quot;line&quot;&gt;&lt;span class=&quot;a&quot;&gt;Labour Total (Incl. Non Productive Adj.):&lt;/span&gt;&lt;span class=&quot;n&quot;&gt;&#x27; + money(labourTotal) + &#x27;&lt;/span&gt;&lt;/div&gt;&#x27; +</pre><div class="lbl">CODE<button onclick="cp('c21',this)">Copy</button></div><pre id="c21">                 (fringeBen ? &#x27;&lt;div class=&quot;line&quot;&gt;&lt;span class=&quot;a&quot;&gt;Fringe &amp;amp; Benefits&lt;/span&gt;&lt;span class=&quot;n&quot;&gt;&#x27; + money(fringeBen) + &#x27;&lt;/span&gt;&lt;/div&gt;&#x27; : &#x27;&#x27;) +</pre><div class="why">WHY: Shows a Fringe &amp; Benefits line only when it is non-zero</div></section><section class="chg" id="h22"><h3>CHANGE 22: Database - EstimateCostSettings_Rollback.sql</h3><div class="op">OP: <b>NEW_FILE</b></div><div class="lbl">CODE<button onclick="cp('c22',this)">Copy</button></div><pre id="c22">/* ============================================================================
+   EstimateCostSettings_Rollback.sql
+   Deploy the PREVIOUS app build first, then run this.
+   WARNING: dropping the columns loses every per-estimate include/exclude
+   choice and saved rate. Take a backup of the three tables first if needed.
+   ============================================================================ */
+DROP TRIGGER IF EXISTS [SBCES].[TR_VehicleList_SnapshotCostRates];
+DROP TRIGGER IF EXISTS [SBCES].[TR_MbList_SnapshotCostRates];
+DROP TRIGGER IF EXISTS [SBCES].[TR_RbMasterlist_SnapshotCostRates];
+GO
+DROP FUNCTION IF EXISTS [SBCES].[fnEstimateCostSettings];
+DROP FUNCTION IF EXISTS [SBCES].[fnGlobalCostRates];
+GO
+
+ALTER TABLE [SBCES].[VehicleList] DROP CONSTRAINT
+    [DF_VehicleList_IncludeTax], [DF_VehicleList_IncludeFringe], [DF_VehicleList_IncludeBenefit],
+    [DF_VehicleList_IncludeOverhead], [DF_VehicleList_IncludeNpa], [DF_VehicleList_CostSettingsVer];
+ALTER TABLE [SBCES].[VehicleList] DROP COLUMN
+    [IncludeTax], [IncludeFringe], [IncludeBenefit], [IncludeOverhead], [IncludeNpa],
+    [SavedTaxRate], [SavedFringeRate], [SavedBenefitRate], [SavedOverheadRate], [SavedNpaRate], [CostSettingsVer];
+GO
+
+ALTER TABLE [SBCES].[MbList] DROP CONSTRAINT
+    [DF_MbList_IncludeTax], [DF_MbList_IncludeFringe], [DF_MbList_IncludeBenefit],
+    [DF_MbList_IncludeOverhead], [DF_MbList_IncludeNpa], [DF_MbList_CostSettingsVer];
+ALTER TABLE [SBCES].[MbList] DROP COLUMN
+    [IncludeTax], [IncludeFringe], [IncludeBenefit], [IncludeOverhead], [IncludeNpa],
+    [SavedTaxRate], [SavedFringeRate], [SavedBenefitRate], [SavedOverheadRate], [SavedNpaRate], [CostSettingsVer];
+GO
+
+ALTER TABLE [SBCES].[RbMasterlist] DROP CONSTRAINT
+    [DF_RbMasterlist_IncludeTax], [DF_RbMasterlist_IncludeFringe], [DF_RbMasterlist_IncludeBenefit],
+    [DF_RbMasterlist_IncludeOverhead], [DF_RbMasterlist_IncludeNpa], [DF_RbMasterlist_CostSettingsVer];
+ALTER TABLE [SBCES].[RbMasterlist] DROP COLUMN
+    [IncludeTax], [IncludeFringe], [IncludeBenefit], [IncludeOverhead], [IncludeNpa],
+    [SavedTaxRate], [SavedFringeRate], [SavedBenefitRate], [SavedOverheadRate], [SavedNpaRate], [CostSettingsVer];
+GO
+</pre><div class="why">WHY: Rollback. Deploy the previous app build first. Drops all per-estimate choices.</div></section>
+<h2>Regression</h2>
+<ul>
+<li>Tables touched: SBCES.VehicleList, SBCES.MbList, SBCES.RbMasterlist (new columns and AFTER INSERT triggers). Existing INSERTs use explicit column lists, and none use OUTPUT INSERTED, so the triggers are safe.</li>
+<li>Routes: <code>GetTotalCostInEstimates</code> is unchanged; its queries now read from <code>fnEstimateCostSettings</code>. New routes: <code>/TotalCost/GetEstimateSettings</code>, <code>SaveEstimateSettings</code>, <code>RefreshEstimateSettingsRates</code>.</li>
+<li>Not changed: Arch* tables and archived grids, the unused legacy methods (<code>GetTotalCostInVehicleEstimates</code>, <code>GetTotalCostInMbEstimates</code>, <code>GetTotalCostInRBEstimates</code>), and the <code>ViewReport</code> print path. Confirm whether <code>ViewReport</code> is still used for printing; if it is, it still reads the old values.</li>
+<li>Copying an estimate: the trigger gives the copy today's rates. Flag values on the copy come from the column defaults, not from the source. Copy them in the copy code if that matters.</li>
+<li>Row-level edits to Settings do not change any existing estimate until a user clicks "Use current rates".</li>
+</ul>
+<h2>Test steps</h2>
+<ol>
+<li>Before deploy, note Total Cost and Labour figures for one Vehicle, one Make vs Buy and one Rebuilt estimate. After deploy they must match to the cent.</li>
+<li>Change OVERHEAD in Administration > Change Settings. Reopen the same estimates: no change. The panel shows the rate "(changed)".</li>
+<li>Untick Overhead, Apply: the overhead line shows 0.00 and "(excluded)", and the totals drop by that amount. Re-tick: restored.</li>
+<li>Untick Tax: the tax line is 0.00 and the With-Tax totals equal the Excluding-Tax totals.</li>
+<li>Tick Fringe and Benefit on a Vehicle estimate: a "Fringe &amp; Benefits" line appears and Labour Total stays the same.</li>
+<li>Open one estimate in two browsers, save in one, then save in the other: the second gets the "changed by someone else" message.</li>
+<li>Log in as role 4: checkboxes and buttons are disabled; a direct POST returns 403.</li>
+<li>Create a new estimate of each type: the saved rates equal the current Settings values.</li>
+</ol>
+<h2>Rollback</h2><p>CHANGE 22 (last block). Deploy the previous app build before running it.</p>
+<script>
+function cp(id,btn){var t=document.getElementById(id).textContent;var done=function(){btn.textContent='Copied';btn.className='ok';setTimeout(function(){btn.textContent='Copy';btn.className='';},1500);};
+if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done,function(){fb(t,done)});}else{fb(t,done);}}
+function fb(t,done){var a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();try{document.execCommand('copy');done();}catch(x){}document.body.removeChild(a);}
+</script></body></html>
