@@ -1,0 +1,112 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Vehicle Estimate - Labour Task Summary Cut-off Fix</title>
+<style>body{font:15px/1.5 system-ui,Arial,sans-serif;max-width:960px;margin:24px auto;padding:0 16px;color:#222}
+h1{font-size:22px}h2{margin-top:28px;border-bottom:1px solid #ccc;padding-bottom:4px}h3{font-size:15px;margin:0 0 6px}
+pre{background:#f5f5f5;border:1px solid #ddd;padding:10px;overflow:auto;font:12.5px/1.4 Consolas,monospace;white-space:pre}
+pre.new{background:#eef8ee;border-color:#b9dfb9}.chg{border:1px solid #ccc;border-radius:6px;padding:12px;margin:14px 0}
+.lbl{font-size:12px;font-weight:bold;color:#555;margin:8px 0 2px}.meta{margin:0}code{background:#f0f0f0;padding:1px 4px}</style></head><body>
+<h1>Vehicle Estimate - Labour Task Summary cut off</h1>
+<p>MODE: AppData+Bug &middot; Estimate 4851 &middot; Anchors verified 5/5 &middot; JS syntax checked with node</p>
+<h2>1. Symptom</h2><p>Labour Task Summary stops at row 20 on the UI and in the PDF. The total row, Labour Hours Summary, Material Cost Summary and cost totals never show. The page reads "Page 1 of 1".</p>
+<h2>2. Trace</h2><ol>
+<li><code>Views/Vehicles/Index.cshtml:578</code>, <code>:1003</code> load <code>/Vehicles/TotalCostPartial</code>. CHECKPOINT: Network tab shows the call.</li>
+<li><code>Controllers/Vehicles/VehiclesController.cs:700</code> returns <code>PartialView("_VehicleTotalCostPdf")</code>. CHECKPOINT: breakpoint is hit.</li>
+<li><code>Views/Shared/_VehicleTotalCostPdf.cshtml:29-36</code> <code>.page { height:11in; overflow:hidden }</code>. CHECKPOINT: unchecking overflow in DevTools reveals the rows.</li>
+<li><code>Views/Shared/_VehicleTotalCostPdf.cshtml:780-849</code> <code>summaryPage</code> renders all tasks, both summary boxes and totals on one page. CHECKPOINT: <code>d.LabourTasks.length</code> is above 20.</li>
+<li><code>Views/Shared/_VehicleTotalCostPdf.cshtml:921-923</code> <code>pageHtml(d, summary, 1, 1)</code> hard-codes "Page 1 of 1".</li>
+<li>Materials already paginate with <code>chunk()</code> (<code>:731</code>, <code>:867</code>, <code>:880</code>).</li></ol>
+<h2>3. Root cause</h2><p><code>summaryPage()</code> puts every labour task into one fixed 11in page with <code>overflow:hidden</code>, so rows and blocks past the bottom are clipped. Also at <code>:787</code>, <code>tW += num(t.Hours)</code> totals Wrench Time from <code>Hours</code> though the column shows <code>AdjustedHours</code>.</p>
+<h2>4. Fix</h2><p>NO DATABASE CHANGES NEEDED.</p>
+<section class="chg"><h3>CHANGE 1: JS (inline) - Views/Shared/_VehicleTotalCostPdf.cshtml</h3>
+<p class="meta"><b>OP:</b> ADD_AFTER</p><p class="lbl">ANCHOR (verbatim)</p><pre>    var ROWS_FIRST_PAGE = 13;
+    var ROWS_NEXT_PAGE  = 15;</pre>
+<p class="lbl">CODE</p><pre class="new">    var ROWS_FIRST_PAGE = 13;
+    var ROWS_NEXT_PAGE  = 15;
+
+    // Rows per page for the labour task table (task names wrap to 2 lines; 20 rows filled page 1 in the field PDF)
+    var LABOUR_ROWS_FIRST_PAGE   = 18;
+    var LABOUR_ROWS_NEXT_PAGE    = 18;
+    // Hours/material summary + totals stay on the last labour page only if it has this many rows or fewer
+    var LABOUR_ROWS_WITH_SUMMARY = 6;</pre><p><b>WHY:</b> Sets the labour rows per page. 18 leaves room under the 20 two-line rows that filled page 1 of the attached PDF.</p></section>
+<section class="chg"><h3>CHANGE 2: JS (inline) - Views/Shared/_VehicleTotalCostPdf.cshtml</h3>
+<p class="meta"><b>OP:</b> MODIFY</p><p class="lbl">ANCHOR (verbatim)</p><pre>    // ===== Page 1: summary (CES-007) =====
+    function summaryPage(d) {
+        var tasks = d.LabourTasks || [];
+        var lines = d.MaterialLines || [];
+
+    // Labour task table (Time = Hours, Wrench Time = AdjustedHours)
+        var tr = &#x27;&#x27;, tH = 0, tW = 0;
+        tasks.forEach(function (t) {
+    tH += num(t.Hours); tW += num(t.Hours);
+            tr += &#x27;&lt;tr&gt;&lt;td&gt;&#x27; + esc(t.Task) + &#x27;&lt;/td&gt;&lt;td&gt;&#x27; + esc(t.CC) + &#x27;&lt;/td&gt;&lt;td&gt;&#x27; + esc(t.LabourDefinition) + &#x27;&lt;/td&gt;&#x27; +
+    &#x27;&lt;td class=&quot;r&quot;&gt;&#x27; + hhmm(t.Hours) + &#x27;&lt;/td&gt;&lt;td class=&quot;r&quot;&gt;&#x27; + hhmm(t.AdjustedHours) + &#x27;&lt;/td&gt;&lt;/tr&gt;&#x27;;
+        });
+        tr += &#x27;&lt;tr class=&quot;tot&quot;&gt;&lt;td colspan=&quot;3&quot;&gt;&lt;/td&gt;&lt;td class=&quot;r&quot;&gt;&#x27; + hhmm(tH) + &#x27;&lt;/td&gt;&lt;td class=&quot;r last&quot;&gt;&#x27; + hhmm(tW) + &#x27;&lt;/td&gt;&lt;/tr&gt;&#x27;;</pre>
+<p class="lbl">CODE</p><pre class="new">    // ===== Labour summary pages (CES-007) =====
+    function summaryPages(d) {
+        var tasks = d.LabourTasks || [];
+        var lines = d.MaterialLines || [];
+
+        // Labour task table (Time = Hours, Wrench Time = AdjustedHours)
+        var tH = 0, tW = 0;
+        tasks.forEach(function (t) { tH += num(t.Hours); tW += num(t.AdjustedHours); });
+        var totRow = &#x27;&lt;tr class=&quot;tot&quot;&gt;&lt;td colspan=&quot;3&quot;&gt;&lt;/td&gt;&lt;td class=&quot;r&quot;&gt;&#x27; + hhmm(tH) + &#x27;&lt;/td&gt;&lt;td class=&quot;r last&quot;&gt;&#x27; + hhmm(tW) + &#x27;&lt;/td&gt;&lt;/tr&gt;&#x27;;
+        var groups = chunk(tasks, LABOUR_ROWS_FIRST_PAGE, LABOUR_ROWS_NEXT_PAGE);</pre><p><b>WHY:</b> Splits the tasks into page-sized groups and makes the Wrench Time total add up AdjustedHours.</p></section>
+<section class="chg"><h3>CHANGE 3: JS (inline) - Views/Shared/_VehicleTotalCostPdf.cshtml</h3>
+<p class="meta"><b>OP:</b> MODIFY</p><p class="lbl">ANCHOR (verbatim)</p><pre>        var h = &#x27;&#x27;;
+        h += &#x27;&lt;div class=&quot;box&quot; style=&quot;margin-top:6px;&quot;&gt;&#x27; +
+               &#x27;&lt;div class=&quot;box-title&quot;&gt;LABOUR TASK SUMMARY&lt;/div&gt;&#x27; +
+               &#x27;&lt;table class=&quot;lt&quot; style=&quot;width:100%;&quot;&gt;&lt;thead&gt;&lt;tr&gt;&#x27; +
+                 &#x27;&lt;th style=&quot;width:2.6in&quot;&gt;&lt;span&gt;Task&lt;/span&gt;&lt;/th&gt;&#x27; +
+                 &#x27;&lt;th style=&quot;width:0.6in&quot;&gt;&lt;span&gt;CC&lt;/span&gt;&lt;/th&gt;&#x27; +
+                 &#x27;&lt;th&gt;&lt;span&gt;Labour Definition&lt;/span&gt;&lt;/th&gt;&#x27; +
+                 &#x27;&lt;th class=&quot;r&quot; style=&quot;width:0.7in&quot;&gt;&lt;span&gt;Time&lt;/span&gt;&lt;/th&gt;&#x27; +
+                 &#x27;&lt;th class=&quot;r&quot; style=&quot;width:0.8in&quot;&gt;&lt;span&gt;Wrench&lt;br/&gt;Time&lt;/span&gt;&lt;/th&gt;&#x27; +
+               &#x27;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&#x27; + tr + &#x27;&lt;/tbody&gt;&lt;/table&gt;&lt;/div&gt;&#x27;;</pre>
+<p class="lbl">CODE</p><pre class="new">        var pages = groups.map(function (grp, idx) {
+            var tr = grp.map(function (t) {
+                return &#x27;&lt;tr&gt;&lt;td&gt;&#x27; + esc(t.Task) + &#x27;&lt;/td&gt;&lt;td&gt;&#x27; + esc(t.CC) + &#x27;&lt;/td&gt;&lt;td&gt;&#x27; + esc(t.LabourDefinition) + &#x27;&lt;/td&gt;&#x27; +
+                       &#x27;&lt;td class=&quot;r&quot;&gt;&#x27; + hhmm(t.Hours) + &#x27;&lt;/td&gt;&lt;td class=&quot;r&quot;&gt;&#x27; + hhmm(t.AdjustedHours) + &#x27;&lt;/td&gt;&lt;/tr&gt;&#x27;;
+            }).join(&#x27;&#x27;) + (idx === groups.length - 1 ? totRow : &#x27;&#x27;);
+            return { code: &#x27;CES-007&#x27;, html:
+               &#x27;&lt;div class=&quot;box&quot; style=&quot;margin-top:6px;&quot;&gt;&#x27; +
+               (idx === 0 ? &#x27;&lt;div class=&quot;box-title&quot;&gt;LABOUR TASK SUMMARY&lt;/div&gt;&#x27; : &#x27;&#x27;) +
+               &#x27;&lt;table class=&quot;lt&quot; style=&quot;width:100%;&quot;&gt;&lt;thead&gt;&lt;tr&gt;&#x27; +
+                 &#x27;&lt;th style=&quot;width:2.6in&quot;&gt;&lt;span&gt;Task&lt;/span&gt;&lt;/th&gt;&#x27; +
+                 &#x27;&lt;th style=&quot;width:0.6in&quot;&gt;&lt;span&gt;CC&lt;/span&gt;&lt;/th&gt;&#x27; +
+                 &#x27;&lt;th&gt;&lt;span&gt;Labour Definition&lt;/span&gt;&lt;/th&gt;&#x27; +
+                 &#x27;&lt;th class=&quot;r&quot; style=&quot;width:0.7in&quot;&gt;&lt;span&gt;Time&lt;/span&gt;&lt;/th&gt;&#x27; +
+                 &#x27;&lt;th class=&quot;r&quot; style=&quot;width:0.8in&quot;&gt;&lt;span&gt;Wrench&lt;br/&gt;Time&lt;/span&gt;&lt;/th&gt;&#x27; +
+               &#x27;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&#x27; + tr + &#x27;&lt;/tbody&gt;&lt;/table&gt;&lt;/div&gt;&#x27; };
+        });
+
+        var h = &#x27;&#x27;;</pre><p><b>WHY:</b> Builds one labour table per page, total row only on the last. h now holds just the summary boxes and totals.</p></section>
+<section class="chg"><h3>CHANGE 4: JS (inline) - Views/Shared/_VehicleTotalCostPdf.cshtml</h3>
+<p class="meta"><b>OP:</b> MODIFY</p><p class="lbl">ANCHOR (verbatim)</p><pre>        return { code: &#x27;CES-007&#x27;, html: h };
+    }</pre>
+<p class="lbl">CODE</p><pre class="new">        if (groups[groups.length - 1].length &lt;= LABOUR_ROWS_WITH_SUMMARY) {
+            pages[pages.length - 1].html += h;
+        } else {
+            pages.push({ code: &#x27;CES-007&#x27;, html: h });
+        }
+        return pages;
+    }</pre><p><b>WHY:</b> Puts the summary boxes and totals on the last labour page if they fit, otherwise on a new CES-007 page.</p></section>
+<section class="chg"><h3>CHANGE 5: JS (inline) - Views/Shared/_VehicleTotalCostPdf.cshtml</h3>
+<p class="meta"><b>OP:</b> MODIFY</p><p class="lbl">ANCHOR (verbatim)</p><pre>        var summary = summaryPage(d);
+        var mats = materialPages(d);
+        var out = pageHtml(d, summary, 1, 1);</pre>
+<p class="lbl">CODE</p><pre class="new">        var sums = summaryPages(d);
+        var mats = materialPages(d);
+        var out = &#x27;&#x27;;
+        sums.forEach(function (p, i) { out += pageHtml(d, p, i + 1, sums.length); });</pre><p><b>WHY:</b> Renders every CES-007 page and replaces the hard-coded Page 1 of 1 with Page i of N.</p></section>
+
+<h2>5. Rollback</h2><p>No database change. Revert <code>_VehicleTotalCostPdf.cshtml</code>.</p>
+<h2>6. Regression</h2><ul><li>Only <code>VehiclesController.TotalCostPartial</code> returns this view (both Final Estimate tab loaders).</li>
+<li>Print copies <code>#pages.innerHTML</code>, so it picks up the new pages automatically.</li><li>Material pages and numbering unchanged.</li>
+<li>6 tasks or fewer: same single page. 7 to 18: summary and totals move to a second CES-007 page.</li>
+<li>Wrench Time total changes where AdjustedHours differs from Hours (old value was wrong).</li><li>MakeVsBuy and RebuiltPart views not touched.</li></ul>
+<h2>7. Test steps</h2><ol><li>Open estimate 4851, Final Estimate tab: several CES-007 pages, "Page i of N", last task and total row present.</li>
+<li>Last CES-007 page: both summary boxes and Total Cost with Tax fully visible.</li><li>Wrench Time total equals the column sum.</li>
+<li>Print to PDF: matches screen, nothing clipped.</li><li>Estimate with 6 tasks or fewer: still one page. With 0 tasks: no console error.</li>
+<li>If long task names still clip, lower <code>LABOUR_ROWS_FIRST_PAGE</code> / <code>LABOUR_ROWS_NEXT_PAGE</code>; if the summary clips, lower <code>LABOUR_ROWS_WITH_SUMMARY</code>.</li></ol>
+<h2>Observations</h2><ul><li><code>Controllers/Parts/TotalCostController.cs:2251</code> points to <code>_Vehicle_VehicleEstimateReport.cshtml</code>. NOT FOUND IN CONTEXT: file is not in Views/Shared.</li></ul>
+</body></html>
