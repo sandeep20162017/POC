@@ -1,0 +1,1808 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Make vs Buy cost settings - next steps and SQL rollback</title><style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px auto;max-width:1100px;color:#1b2430;line-height:1.45;padding:0 16px}
+h1{font-size:22px}h2{font-size:17px;margin-top:28px;border-bottom:1px solid #d6dde7;padding-bottom:4px}h3{font-size:14.5px;margin:0 0 4px 0;word-break:break-all}
+.chg{border:1px solid #d6dde7;border-radius:6px;padding:12px 14px;margin:14px 0;background:#fbfcfe}
+pre{background:#0f1720;color:#e6edf3;padding:10px 12px;border-radius:4px;overflow:auto;font:12px/1.45 Consolas,monospace;margin:4px 0 8px 0;white-space:pre}
+.lbl{font-size:12px;font-weight:600;color:#55657a;display:flex;align-items:center;gap:10px;margin-top:6px}
+button{font-size:12px;padding:2px 10px;border:1px solid #1f4e8c;background:#fff;color:#1f4e8c;border-radius:4px;cursor:pointer}button.ok{background:#166534;color:#fff;border-color:#166534}
+.op{font-size:12px;color:#55657a}.why{font-size:13px}.note{background:#fff7e6;border:1px solid #f2d49b;border-radius:6px;padding:8px 12px;margin:10px 0;font-size:13.5px}
+.q{background:#eef5ff;border:1px solid #b9d2f5;border-radius:6px;padding:8px 14px;margin:10px 0;font-size:13.5px}
+td,th{border:1px solid #d6dde7;padding:4px 8px;font-size:13px;text-align:left;vertical-align:top}table{border-collapse:collapse}li{margin:3px 0}</style></head><body><h1>Make vs Buy cost settings: next steps and SQL-only rollback</h1>
+<div>Domain: MakeVsBuy only &nbsp;|&nbsp; Database state: you ran the full install script (the pasted script is identical to <code>MvB_CostSettings_Install.sql</code>; I compared it statement by statement).</div>
+<div class="note"><b>Not compiled or run.</b> No dotnet or SQL Server was available to me. Anchors in section 1 were checked against your current files by script (<b>7/7 found exactly once</b>; the new files have no anchor) and the inline JavaScript passes <code>node --check</code>. Run the SQL on DEV first.</div>
+
+<h2>What your database has now</h2>
+<table>
+<tr><th>Item</th><th>State after your script</th></tr>
+<tr><td>SBCES.MbList</td><td>11 new columns: 5 ticks (Tax, Fringe, Benefit, Overhead, NPA), 5 saved rates, 1 version counter. Ticks default to <b>Tax on, Overhead on, NPA on, Fringe off, Benefit off</b>, so every existing total is the same as before.</td></tr>
+<tr><td>Existing estimates</td><td>The backfill step stored <b>today's Settings rates</b> on every existing row (frozen). Totals are unchanged today; a later change in Administration &gt; Change Settings will <b>not</b> reach them unless a user clicks "Use current rates". This is option (b) of question Q3 in the business file.</td></tr>
+<tr><td>New estimates</td><td>The trigger saves the Settings rates in force when the estimate is created.</td></tr>
+<tr><td>Functions</td><td><code>SBCES.fnGlobalCostRates</code> and <code>SBCES.fnEstimateCostSettings</code>.</td></tr>
+<tr><td>Application</td><td><b>Not changed yet.</b> The running app ignores the new columns, so nothing is visible on screen. Copy and archive procedures are unchanged.</td></tr>
+</table>
+<div class="note"><b>Do not run <code>MvB_Minimal_Install.sql</code> on top of this.</b> It detects the older columns and stops by design. Choose one: continue with section 1 (keeps what you ran), or run section 2 (rollback) and then use the minimal pack.</div>
+
+<h1 style="margin-top:36px">Section 1. Included in this version, and the next steps</h1>
+<h2>Step 1. Database install (already run on your DEV database)</h2>
+<p>This is the install script as you ran it, so the code base is complete for the next environment. <b>The only differences from what you pasted:</b> a header comment, and a guard at the top that stops the script if the columns already exist, so it cannot be run twice by mistake. Do not run it again on your DEV database. For another database, back up first and run it once, then go to step 2.</p>
+<div class="lbl">MvB_CostSettings_Install.sql (full script, hand to the DBA)<button onclick="cp('inst',this)">Copy</button></div><pre id="inst">/* ============================================================================
+   MvB_CostSettings_Install.sql   (Make vs Buy only)
+   Adds per-estimate include/exclude flags + saved rates to SBCES.MbList for:
+     TAX_RATE, FRINGE, BENEFIT, OVERHEAD, NON_PRODUCTIVE_ADJUSTMENT
+   Safe to deploy BEFORE the app change: the current app ignores the new columns.
+   Run each GO batch in order, in a DEV copy of the CES database first.
+   Defaults keep today&#x27;s totals unchanged: Fringe and Benefit OFF (today they
+   are fixed at 0 for Make vs Buy), Tax, Overhead, NPA ON.
+   ============================================================================ */
+
+/* ---- GUARD: do not run twice (the columns already exist) ------------------ */
+IF COL_LENGTH(&#x27;SBCES.MbList&#x27;, &#x27;IncludeTax&#x27;) IS NOT NULL
+BEGIN
+    RAISERROR(&#x27;MvB_CostSettings_Install.sql was already run on this database (SBCES.MbList.IncludeTax exists). Nothing was changed.&#x27;, 16, 1);
+    SET NOEXEC ON;
+END
+GO
+
+/* ---- 0. PRE-CHECK (expect 5 rows; note the values) ----------------------- */
+SELECT Parameter, Value
+FROM   SBCES.CesSettings
+WHERE  Parameter IN (&#x27;TAX_RATE&#x27;,&#x27;FRINGE&#x27;,&#x27;BENEFIT&#x27;,&#x27;OVERHEAD&#x27;,&#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27;);
+SELECT COUNT(*) AS MbListRows FROM SBCES.MbList;
+GO
+
+/* ---- 1. Current global rates (one row) ----------------------------------- */
+CREATE OR ALTER FUNCTION [SBCES].[fnGlobalCostRates]()
+RETURNS TABLE
+AS
+RETURN
+(
+    SELECT
+        COALESCE(MAX(CASE WHEN Parameter = &#x27;TAX_RATE&#x27;                  THEN TRY_CAST(REPLACE(Value, &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6)) END), 0) AS TaxRate,
+        COALESCE(MAX(CASE WHEN Parameter = &#x27;FRINGE&#x27;                    THEN TRY_CAST(REPLACE(Value, &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6)) END), 0) AS FringeRate,
+        COALESCE(MAX(CASE WHEN Parameter = &#x27;BENEFIT&#x27;                   THEN TRY_CAST(REPLACE(Value, &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6)) END), 0) AS BenefitRate,
+        COALESCE(MAX(CASE WHEN Parameter = &#x27;OVERHEAD&#x27;                  THEN TRY_CAST(REPLACE(Value, &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6)) END), 0) AS OverheadRate,
+        COALESCE(MAX(CASE WHEN Parameter = &#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27; THEN TRY_CAST(REPLACE(Value, &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6)) END), 1) AS NpaRate
+    FROM [SBCES].[CesSettings]
+    WHERE Parameter IN (&#x27;TAX_RATE&#x27;,&#x27;FRINGE&#x27;,&#x27;BENEFIT&#x27;,&#x27;OVERHEAD&#x27;,&#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27;)
+);
+GO
+
+/* ---- 2. New columns on MbList -------------------------------------------- */
+ALTER TABLE [SBCES].[MbList] ADD
+    [IncludeTax]        BIT NOT NULL CONSTRAINT [DF_MbList_IncludeTax]      DEFAULT (1),
+    [IncludeFringe]     BIT NOT NULL CONSTRAINT [DF_MbList_IncludeFringe]   DEFAULT (0),
+    [IncludeBenefit]    BIT NOT NULL CONSTRAINT [DF_MbList_IncludeBenefit]  DEFAULT (0),
+    [IncludeOverhead]   BIT NOT NULL CONSTRAINT [DF_MbList_IncludeOverhead] DEFAULT (1),
+    [IncludeNpa]        BIT NOT NULL CONSTRAINT [DF_MbList_IncludeNpa]      DEFAULT (1),
+    [SavedTaxRate]      DECIMAL(18,6) NULL,
+    [SavedFringeRate]   DECIMAL(18,6) NULL,
+    [SavedBenefitRate]  DECIMAL(18,6) NULL,
+    [SavedOverheadRate] DECIMAL(18,6) NULL,
+    [SavedNpaRate]      DECIMAL(18,6) NULL,
+    [CostSettingsVer]   INT NOT NULL CONSTRAINT [DF_MbList_CostSettingsVer] DEFAULT (0);
+GO
+
+/* ---- 3. Backfill: freeze every existing estimate at today&#x27;s rates -------- */
+UPDATE m
+SET    m.SavedTaxRate = g.TaxRate, m.SavedFringeRate = g.FringeRate, m.SavedBenefitRate = g.BenefitRate,
+       m.SavedOverheadRate = g.OverheadRate, m.SavedNpaRate = g.NpaRate
+FROM   [SBCES].[MbList] m CROSS JOIN [SBCES].[fnGlobalCostRates]() g
+WHERE  m.SavedTaxRate IS NULL;
+GO
+
+/* ---- 4. Trigger: a NEW estimate saves the rates current at creation ------- */
+CREATE OR ALTER TRIGGER [SBCES].[TR_MbList_SnapshotCostRates]
+ON [SBCES].[MbList]
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    UPDATE m
+    SET    m.SavedTaxRate      = COALESCE(m.SavedTaxRate,      g.TaxRate),
+           m.SavedFringeRate   = COALESCE(m.SavedFringeRate,   g.FringeRate),
+           m.SavedBenefitRate  = COALESCE(m.SavedBenefitRate,  g.BenefitRate),
+           m.SavedOverheadRate = COALESCE(m.SavedOverheadRate, g.OverheadRate),
+           m.SavedNpaRate      = COALESCE(m.SavedNpaRate,      g.NpaRate)
+    FROM   [SBCES].[MbList] m
+           INNER JOIN inserted i ON i.MbNumber = m.MbNumber
+           CROSS JOIN [SBCES].[fnGlobalCostRates]() g;
+END
+GO
+
+/* ---- 5. Effective values for one estimate --------------------------------
+   @EstimateType : &#x27;MB&#x27; (Make vs Buy)      @EstimateKey : MbNumber
+   Eff* columns = value the calculation must use (0 when excluded; the
+   non-productive adjustment is a divisor, so it falls back to 1).
+   If the estimate is not found, the current global rates are returned.        */
+CREATE OR ALTER FUNCTION [SBCES].[fnEstimateCostSettings]
+(
+    @EstimateType VARCHAR(10),
+    @EstimateKey  VARCHAR(30)
+)
+RETURNS TABLE
+AS
+RETURN
+(
+    WITH e AS
+    (
+        SELECT IncludeTax, IncludeFringe, IncludeBenefit, IncludeOverhead, IncludeNpa,
+               SavedTaxRate, SavedFringeRate, SavedBenefitRate, SavedOverheadRate, SavedNpaRate, CostSettingsVer
+        FROM   [SBCES].[MbList]
+        WHERE  @EstimateType = &#x27;MB&#x27; AND MbNumber = @EstimateKey
+    ),
+    s AS
+    (
+        SELECT
+            CAST(COALESCE(e.IncludeTax, 1) AS BIT)      AS IncludeTax,
+            CAST(COALESCE(e.IncludeFringe, 0) AS BIT)   AS IncludeFringe,
+            CAST(COALESCE(e.IncludeBenefit, 0) AS BIT)  AS IncludeBenefit,
+            CAST(COALESCE(e.IncludeOverhead, 1) AS BIT) AS IncludeOverhead,
+            CAST(COALESCE(e.IncludeNpa, 1) AS BIT)      AS IncludeNpa,
+            COALESCE(e.SavedTaxRate,      g.TaxRate)      AS SavedTaxRate,
+            COALESCE(e.SavedFringeRate,   g.FringeRate)   AS SavedFringeRate,
+            COALESCE(e.SavedBenefitRate,  g.BenefitRate)  AS SavedBenefitRate,
+            COALESCE(e.SavedOverheadRate, g.OverheadRate) AS SavedOverheadRate,
+            COALESCE(e.SavedNpaRate,      g.NpaRate)      AS SavedNpaRate,
+            g.TaxRate      AS CurTaxRate,
+            g.FringeRate   AS CurFringeRate,
+            g.BenefitRate  AS CurBenefitRate,
+            g.OverheadRate AS CurOverheadRate,
+            g.NpaRate      AS CurNpaRate,
+            COALESCE(e.CostSettingsVer, 0) AS Ver
+        FROM   [SBCES].[fnGlobalCostRates]() g
+               LEFT JOIN e ON 1 = 1
+    )
+    SELECT s.*,
+        CASE WHEN s.IncludeTax      = 1 THEN s.SavedTaxRate      ELSE 0 END AS EffTaxRate,
+        CASE WHEN s.IncludeFringe   = 1 THEN s.SavedFringeRate   ELSE 0 END AS EffFringeRate,
+        CASE WHEN s.IncludeBenefit  = 1 THEN s.SavedBenefitRate  ELSE 0 END AS EffBenefitRate,
+        CASE WHEN s.IncludeOverhead = 1 THEN s.SavedOverheadRate ELSE 0 END AS EffOverheadRate,
+        CASE WHEN s.IncludeNpa = 1 AND s.SavedNpaRate &gt; 0 THEN s.SavedNpaRate ELSE 1 END AS EffNpa
+    FROM s
+);
+GO
+
+SET NOEXEC OFF;
+GO
+
+/* ---- 6. POST-CHECK (expect 0) -------------------------------------------- */
+SELECT COUNT(*) AS MbListNullRates FROM SBCES.MbList WHERE SavedTaxRate IS NULL;
+-- Spot check one estimate:
+-- SELECT * FROM SBCES.fnEstimateCostSettings(&#x27;MB&#x27;, &#x27;&lt;MbNumber&gt;&#x27;);
+GO
+</pre>
+<h2>Step 2. Verify the database (read-only)</h2>
+<p>Run the script and compare each result with the "expect" comment. The optional trigger test is for DEV only; it inserts one row inside a transaction and rolls it back.</p>
+<div class="lbl">VERIFY_Installed_Objects.sql<button onclick="cp('v1',this)">Copy</button></div><pre id="v1">/* VERIFY_Installed_Objects.sql  (read-only, safe to run any time) */
+-- A. Objects (expect 3 rows, all OK)
+SELECT &#x27;Function SBCES.fnGlobalCostRates&#x27;      AS Item, CASE WHEN OBJECT_ID(&#x27;SBCES.fnGlobalCostRates&#x27;)      IS NOT NULL THEN &#x27;OK&#x27; ELSE &#x27;MISSING&#x27; END AS Status
+UNION ALL SELECT &#x27;Function SBCES.fnEstimateCostSettings&#x27;,  CASE WHEN OBJECT_ID(&#x27;SBCES.fnEstimateCostSettings&#x27;)  IS NOT NULL THEN &#x27;OK&#x27; ELSE &#x27;MISSING&#x27; END
+UNION ALL SELECT &#x27;Trigger  SBCES.TR_MbList_SnapshotCostRates&#x27;, CASE WHEN OBJECT_ID(&#x27;SBCES.TR_MbList_SnapshotCostRates&#x27;,&#x27;TR&#x27;) IS NOT NULL THEN &#x27;OK&#x27; ELSE &#x27;MISSING&#x27; END;
+
+-- B. Columns (expect 11)
+SELECT COUNT(*) AS NewColumns
+FROM   sys.columns
+WHERE  object_id = OBJECT_ID(&#x27;SBCES.MbList&#x27;)
+  AND  name IN (&#x27;IncludeTax&#x27;,&#x27;IncludeFringe&#x27;,&#x27;IncludeBenefit&#x27;,&#x27;IncludeOverhead&#x27;,&#x27;IncludeNpa&#x27;,
+                &#x27;SavedTaxRate&#x27;,&#x27;SavedFringeRate&#x27;,&#x27;SavedBenefitRate&#x27;,&#x27;SavedOverheadRate&#x27;,&#x27;SavedNpaRate&#x27;,&#x27;CostSettingsVer&#x27;);
+
+-- C. Existing estimates: flags are the defaults, rates are stored
+--    Expect: FringeOn = 0, BenefitOn = 0, TaxOn = OverheadOn = NpaOn = Rows, RatesNull = 0
+SELECT COUNT(*) AS Rows_,
+       SUM(CAST(IncludeTax      AS INT)) AS TaxOn,
+       SUM(CAST(IncludeOverhead AS INT)) AS OverheadOn,
+       SUM(CAST(IncludeNpa      AS INT)) AS NpaOn,
+       SUM(CAST(IncludeFringe   AS INT)) AS FringeOn,
+       SUM(CAST(IncludeBenefit  AS INT)) AS BenefitOn,
+       SUM(CASE WHEN SavedTaxRate IS NULL OR SavedFringeRate IS NULL OR SavedBenefitRate IS NULL
+                  OR SavedOverheadRate IS NULL OR SavedNpaRate IS NULL THEN 1 ELSE 0 END) AS RatesNull
+FROM   SBCES.MbList;
+
+-- D. Stored rates equal today&#x27;s Settings (expect 0, if Settings was not changed since the install)
+SELECT COUNT(*) AS RowsDifferentFromSettings
+FROM   SBCES.MbList ml CROSS JOIN SBCES.fnGlobalCostRates() g
+WHERE  ml.SavedTaxRate &lt;&gt; g.TaxRate OR ml.SavedFringeRate &lt;&gt; g.FringeRate OR ml.SavedBenefitRate &lt;&gt; g.BenefitRate
+    OR ml.SavedOverheadRate &lt;&gt; g.OverheadRate OR ml.SavedNpaRate &lt;&gt; g.NpaRate;
+
+-- E. Today&#x27;s Settings, and the effective values for three existing estimates
+SELECT * FROM SBCES.fnGlobalCostRates();
+SELECT TOP (3) ml.MbNumber, f.IncludeTax, f.IncludeFringe, f.IncludeBenefit, f.IncludeOverhead,
+       f.EffTaxRate, f.EffFringeRate, f.EffBenefitRate, f.EffOverheadRate, f.Ver
+FROM   SBCES.MbList ml CROSS APPLY SBCES.fnEstimateCostSettings(&#x27;MB&#x27;, ml.MbNumber) f
+ORDER BY ml.MbNumber;
+-- Expect: Fringe and Benefit flags 0 with Eff rate 0; Tax and Overhead flags 1 with Eff rate = Settings.
+</pre>
+<div class="lbl">TEST_Trigger_DEV_ONLY.sql (optional)<button onclick="cp('v2',this)">Copy</button></div><pre id="v2">/* TEST_Trigger_DEV_ONLY.sql  (optional; DEV database only; nothing is kept) */
+BEGIN TRANSACTION;
+INSERT INTO SBCES.MbList (MbNumber, BuyCode, Keyword) VALUES (&#x27;ZZTEST001&#x27;, &#x27;ZZ&#x27;, &#x27;TRIGGER TEST&#x27;);
+SELECT MbNumber, IncludeTax, IncludeFringe, IncludeBenefit, IncludeOverhead,
+       SavedTaxRate, SavedFringeRate, SavedBenefitRate, SavedOverheadRate, SavedNpaRate
+FROM   SBCES.MbList WHERE MbNumber = &#x27;ZZTEST001&#x27;;       -- expect rates = today&#x27;s Settings
+ROLLBACK TRANSACTION;                                   -- removes the test row
+SELECT COUNT(*) AS TestRowLeft FROM SBCES.MbList WHERE MbNumber = &#x27;ZZTEST001&#x27;;   -- expect 0
+GO
+</pre>
+
+<h2>Step 3. Apply the application changes (9 changes)</h2>
+<p>These are the Make vs Buy changes that match the database you ran: a settings panel (Apply, Cancel, Use current rates) above the Total Cost report, three new actions, and the query edits so the totals read each estimate's ticks and rates. The Non-productive adjustment has a column but no checkbox, because the Make vs Buy cost does not use it.</p>
+<ol style="columns:2;font-size:13px"><li><a href="#c1">1. Model - EstimateCostSettingsModel.cs <span class="op">NEW_FILE</span></a></li><li><a href="#c2">2. Controller - TotalCostController.cs <span class="op">MODIFY</span></a></li><li><a href="#c3">3. Controller - TotalCostController.cs <span class="op">MODIFY</span></a></li><li><a href="#c4">4. Controller - TotalCostController.cs <span class="op">ADD_BEFORE</span></a></li><li><a href="#c5">5. View - _MakeVsBuy_FullEstimateReportPdf.cshtml <span class="op">ADD_BEFORE</span></a></li><li><a href="#c6">6. View - _EstimateSettings.cshtml <span class="op">NEW_FILE</span></a></li><li><a href="#c7">7. JavaScript - _MakeVsBuy_FullEstimateReportPdf.cshtml <span class="op">ADD_AFTER</span></a></li><li><a href="#c8">8. JavaScript - _MakeVsBuy_FullEstimateReportPdf.cshtml <span class="op">MODIFY</span></a></li><li><a href="#c9">9. JavaScript - _MakeVsBuy_FullEstimateReportPdf.cshtml <span class="op">ADD_AFTER</span></a></li></ol>
+<section class="chg" id="c1"><h3>CHANGE 1: Model - CESDEV\Models\Parts\EstimateCostSettingsModel.cs</h3><div class="op">OP: <b>NEW_FILE</b></div><div class="lbl">CODE<button onclick="cp('cc1',this)">Copy</button></div><pre id="cc1">namespace BCES.Models.Parts
+{
+    /// &lt;summary&gt;
+    /// Per-estimate cost settings (include/exclude flags, saved rates, current global rates).
+    /// Columns come from SBCES.fnEstimateCostSettings.
+    /// &lt;/summary&gt;
+    public class EstimateCostSettingsModel
+    {
+        public string Id { get; set; }
+        public string GridType { get; set; }
+
+        // Include / exclude flags
+        public bool IncludeTax { get; set; }
+        public bool IncludeFringe { get; set; }
+        public bool IncludeBenefit { get; set; }
+        public bool IncludeOverhead { get; set; }
+        public bool IncludeNpa { get; set; }
+
+        // Rates saved on this estimate
+        public decimal SavedTaxRate { get; set; }
+        public decimal SavedFringeRate { get; set; }
+        public decimal SavedBenefitRate { get; set; }
+        public decimal SavedOverheadRate { get; set; }
+        public decimal SavedNpaRate { get; set; }
+
+        // Current global rates (Administration &gt; Change Settings)
+        public decimal CurTaxRate { get; set; }
+        public decimal CurFringeRate { get; set; }
+        public decimal CurBenefitRate { get; set; }
+        public decimal CurOverheadRate { get; set; }
+        public decimal CurNpaRate { get; set; }
+
+        // Concurrency token for the settings of this estimate
+        public int Ver { get; set; }
+
+        // Set by the controller
+        public bool CanEdit { get; set; }
+        public bool NpaApplies { get; set; }
+    }
+
+    /// &lt;summary&gt;Posted by the Total Cost tab when saving or refreshing the settings.&lt;/summary&gt;
+    public class SaveEstimateCostSettingsRequest
+    {
+        public string Id { get; set; }
+        public string GridType { get; set; }
+        public bool IncludeTax { get; set; }
+        public bool IncludeFringe { get; set; }
+        public bool IncludeBenefit { get; set; }
+        public bool IncludeOverhead { get; set; }
+        public bool IncludeNpa { get; set; }
+        public int Ver { get; set; }
+    }
+}
+</pre><div class="why">WHY: Read model + save request for the per-estimate settings</div></section><section class="chg" id="c2"><h3>CHANGE 2: Controller - CESDEV\Controllers\Parts\TotalCostController.cs</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line 515 of the original file<button onclick="cp('ca2',this)">Copy</button></div><pre id="ca2">                    new { Id = id });
+
+                // STEP 3: Labour costs
+                var labourCosts = await _dbConnection.QueryFirstOrDefaultAsync&lt;dynamic&gt;(
+                    @&quot;
+                     DECLARE @NonProductiveAdj DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;NON_PRODUCTIVE_ADJUSTMENT&#x27;), &#x27;1&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @Fringe DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;FRINGE&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @Benefit DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;BENEFIT&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @Overhead DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;OVERHEAD&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));
+                DECLARE @TaxRate DECIMAL(18,6) = TRY_CAST(REPLACE(ISNULL((SELECT Value FROM SBCES.CESSETTINGS WHERE Parameter = &#x27;TAX_RATE&#x27;), &#x27;0&#x27;), &#x27;,&#x27;, &#x27;.&#x27;) AS DECIMAL(18,6));</pre><div class="lbl">CODE<button onclick="cp('cc2',this)">Copy</button></div><pre id="cc2">                    new { Id = id });
+
+                // STEP 3: Labour costs
+                var labourCosts = await _dbConnection.QueryFirstOrDefaultAsync&lt;dynamic&gt;(
+                    @&quot;
+                     DECLARE @NonProductiveAdj DECIMAL(18,6), @Fringe DECIMAL(18,6), @Benefit DECIMAL(18,6), @Overhead DECIMAL(18,6), @TaxRate DECIMAL(18,6);
+                     -- Effective values for THIS estimate (include flags + saved rates): SBCES.fnEstimateCostSettings
+                     SELECT @NonProductiveAdj = EffNpa, @Fringe = EffFringeRate, @Benefit = EffBenefitRate, @Overhead = EffOverheadRate, @TaxRate = EffTaxRate
+                     FROM SBCES.fnEstimateCostSettings(&#x27;MB&#x27;, @Id);</pre><div class="why">WHY: Make vs Buy labour/total query: read tax, fringe, benefit, overhead for this estimate (@Id = MbNumber)</div></section><section class="chg" id="c3"><h3>CHANGE 3: Controller - CESDEV\Controllers\Parts\TotalCostController.cs</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line 536 of the original file<button onclick="cp('ca3',this)">Copy</button></div><pre id="ca3">                    WHERE EL.LinkNumber = @Id AND EL.TypeId = &#x27;MB&#x27;
+                )
+
+                -- ACTIVE: Fringe and Benefit excluded (matches Oracle: Labour 101.04, Overhead 73.76)
+                SELECT
+                    ISNULL(SUM(CostHrs * UsagePercent / 100 * RatePerHour), 0) AS TotalLabourCost,
+                    CAST(0 AS DECIMAL(18,6)) AS FringeRate,
+                    CAST(0 AS DECIMAL(18,6)) AS BenefitRate,</pre><div class="lbl">CODE<button onclick="cp('cc3',this)">Copy</button></div><pre id="cc3">                    WHERE EL.LinkNumber = @Id AND EL.TypeId = &#x27;MB&#x27;
+                )
+
+                -- ACTIVE: Fringe and Benefit excluded (matches Oracle: Labour 101.04, Overhead 73.76)
+                SELECT
+                    ISNULL(SUM(CostHrs * UsagePercent / 100 * RatePerHour), 0) AS TotalLabourCost,
+                    @Fringe AS FringeRate,
+                    @Benefit AS BenefitRate,</pre><div class="why">WHY: Fringe and Benefit follow the estimate flags (default OFF = same totals as today)</div></section><section class="chg" id="c4"><h3>CHANGE 4: Controller - CESDEV\Controllers\Parts\TotalCostController.cs</h3><div class="op">OP: <b>ADD_BEFORE</b></div><div class="lbl">ANCHOR (verbatim) - starts at line 2069 of the original file<button onclick="cp('ca4',this)">Copy</button></div><pre id="ca4">        //////////////////////////////////////////////////
+        ///
+        /// &lt;summary&gt;
+        /// View a specific report type</pre><div class="lbl">CODE<button onclick="cp('cc4',this)">Copy</button></div><pre id="cc4">        // ===================== Per-estimate cost settings =====================
+        private static readonly System.Text.RegularExpressions.Regex EstimateIdRegex =
+            new System.Text.RegularExpressions.Regex(@&quot;\A[A-Za-z0-9_-]{1,64}\z&quot;, System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        // Same roles that can edit Labour Details (1, 2, 3). Role 4 is read only.
+        private bool CanEditEstimateSettings()
+        {
+            int roleId = ViewBag.RoleId is int r ? r : 0;
+            return roleId == 1 || roleId == 2 || roleId == 3;
+        }
+
+        // Make vs Buy only. Table and column names are fixed here, never taken from the request.
+        private (string Kind, string Key, string Table, string KeyColumn, object KeyValue)? ResolveEstimateSettingsTarget(string id, string gridType)
+        {
+            if (string.IsNullOrEmpty(id) || !EstimateIdRegex.IsMatch(id))
+            {
+                return null;
+            }
+
+            if (gridType == &quot;MakeVsBuyGrid&quot;)
+            {
+                return (&quot;MB&quot;, id, &quot;MbList&quot;, &quot;MbNumber&quot;, (object)id);
+            }
+
+            return null; // other grid types are not supported by this change
+        }
+
+        private async Task&lt;EstimateCostSettingsModel&gt; LoadEstimateCostSettingsAsync(string kind, string key)
+        {
+            return await _dbConnection.QueryFirstOrDefaultAsync&lt;EstimateCostSettingsModel&gt;(
+                &quot;SELECT * FROM SBCES.fnEstimateCostSettings(@Kind, @Key)&quot;,
+                new { Kind = kind, Key = key });
+        }
+
+        [HttpGet]
+        public async Task&lt;IActionResult&gt; GetEstimateSettings([FromQuery] string id, [FromQuery] string gridType)
+        {
+            try
+            {
+                var target = ResolveEstimateSettingsTarget(id, gridType);
+                if (target == null)
+                {
+                    return BadRequest(&quot;Invalid estimate.&quot;);
+                }
+
+                var model = await LoadEstimateCostSettingsAsync(target.Value.Kind, target.Value.Key);
+                if (model == null)
+                {
+                    return NotFound();
+                }
+
+                model.Id = id;
+                model.GridType = gridType;
+                model.CanEdit = CanEditEstimateSettings();
+                model.NpaApplies = false; // Make vs Buy cost does not use the non-productive adjustment
+                return Json(model);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($&quot;Error in GetEstimateSettings: {ex.Message}&quot;);
+                return StatusCode(500, &quot;An error occurred while loading the estimate settings.&quot;);
+            }
+        }
+
+        [HttpPost]
+        public async Task&lt;IActionResult&gt; SaveEstimateSettings([FromForm] SaveEstimateCostSettingsRequest req)
+        {
+            try
+            {
+                if (req == null) return BadRequest(&quot;Invalid request.&quot;);
+                if (!CanEditEstimateSettings())
+                {
+                    return StatusCode(403, &quot;You do not have permission to change the estimate settings.&quot;);
+                }
+
+                var target = ResolveEstimateSettingsTarget(req.Id, req.GridType);
+                if (target == null)
+                {
+                    return BadRequest(&quot;Invalid estimate.&quot;);
+                }
+
+                string sql = &quot;UPDATE SBCES.&quot; + target.Value.Table +
+                             &quot; SET IncludeTax = @IncludeTax, IncludeFringe = @IncludeFringe, IncludeBenefit = @IncludeBenefit,&quot; +
+                             &quot; IncludeOverhead = @IncludeOverhead, IncludeNpa = @IncludeNpa, CostSettingsVer = CostSettingsVer + 1&quot; +
+                             &quot; WHERE &quot; + target.Value.KeyColumn + &quot; = @KeyValue AND CostSettingsVer = @Ver&quot;;
+
+                int rows = await _dbConnection.ExecuteAsync(sql, new
+                {
+                    req.IncludeTax,
+                    req.IncludeFringe,
+                    req.IncludeBenefit,
+                    req.IncludeOverhead,
+                    req.IncludeNpa,
+                    KeyValue = target.Value.KeyValue,
+                    req.Ver
+                });
+
+                if (rows == 0)
+                {
+                    return StatusCode(409, &quot;These settings were changed by someone else. The latest values have been loaded.&quot;);
+                }
+
+                return Json(new { success = true });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($&quot;Error in SaveEstimateSettings: {ex.Message}&quot;);
+                return StatusCode(500, &quot;An error occurred while saving the estimate settings.&quot;);
+            }
+        }
+
+        // Copies the CURRENT global rates onto this estimate (include/exclude flags are not changed).
+        [HttpPost]
+        public async Task&lt;IActionResult&gt; RefreshEstimateSettingsRates([FromForm] SaveEstimateCostSettingsRequest req)
+        {
+            try
+            {
+                if (req == null) return BadRequest(&quot;Invalid request.&quot;);
+                if (!CanEditEstimateSettings())
+                {
+                    return StatusCode(403, &quot;You do not have permission to change the estimate settings.&quot;);
+                }
+
+                var target = ResolveEstimateSettingsTarget(req.Id, req.GridType);
+                if (target == null)
+                {
+                    return BadRequest(&quot;Invalid estimate.&quot;);
+                }
+
+                var current = await LoadEstimateCostSettingsAsync(target.Value.Kind, target.Value.Key);
+                if (current == null)
+                {
+                    return NotFound();
+                }
+
+                string sql = &quot;UPDATE SBCES.&quot; + target.Value.Table +
+                             &quot; SET SavedTaxRate = @CurTaxRate, SavedFringeRate = @CurFringeRate, SavedBenefitRate = @CurBenefitRate,&quot; +
+                             &quot; SavedOverheadRate = @CurOverheadRate, SavedNpaRate = @CurNpaRate, CostSettingsVer = CostSettingsVer + 1&quot; +
+                             &quot; WHERE &quot; + target.Value.KeyColumn + &quot; = @KeyValue AND CostSettingsVer = @Ver&quot;;
+
+                int rows = await _dbConnection.ExecuteAsync(sql, new
+                {
+                    current.CurTaxRate,
+                    current.CurFringeRate,
+                    current.CurBenefitRate,
+                    current.CurOverheadRate,
+                    current.CurNpaRate,
+                    KeyValue = target.Value.KeyValue,
+                    req.Ver
+                });
+
+                if (rows == 0)
+                {
+                    return StatusCode(409, &quot;These settings were changed by someone else. The latest values have been loaded.&quot;);
+                }
+
+                return Json(new { success = true });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($&quot;Error in RefreshEstimateSettingsRates: {ex.Message}&quot;);
+                return StatusCode(500, &quot;An error occurred while refreshing the estimate rates.&quot;);
+            }
+        }
+</pre><div class="why">WHY: Three actions for Make vs Buy: GetEstimateSettings (GET), SaveEstimateSettings (POST), RefreshEstimateSettingsRates (POST)</div></section><section class="chg" id="c5"><h3>CHANGE 5: View - CESDEV\Views\Shared\_MakeVsBuy_FullEstimateReportPdf.cshtml</h3><div class="op">OP: <b>ADD_BEFORE</b></div><div class="lbl">ANCHOR (verbatim) - starts at line 578 of the original file<button onclick="cp('ca5',this)">Copy</button></div><pre id="ca5">&lt;div class=&quot;report-container&quot; id=&quot;reportContainer&quot; style=&quot;display:none;&quot;&gt;
+    &lt;div id=&quot;pages&quot;&gt;&lt;/div&gt;
+&lt;/div&gt;</pre><div class="lbl">CODE<button onclick="cp('cc5',this)">Copy</button></div><pre id="cc5">@await Html.PartialAsync(&quot;_EstimateSettings&quot;)
+</pre><div class="why">WHY: Settings panel above the report</div></section><section class="chg" id="c6"><h3>CHANGE 6: View - CESDEV\Views\Shared\_EstimateSettings.cshtml</h3><div class="op">OP: <b>NEW_FILE</b></div><div class="lbl">CODE<button onclick="cp('cc6',this)">Copy</button></div><pre id="cc6">@* Per-estimate cost settings panel. Used by the Make vs Buy Total Cost Estimate tab.
+   Needs ViewBag.PartNum (the MbNumber), and a global fetchTotalCostData() on the parent view. *@
+&lt;style&gt;
+    #ecsPanel { border: 1px solid #c9d3e0; border-radius: 6px; background: #f7f9fc; margin: 0 0 12px 0; font-family: inherit; }
+    #ecsPanel .ecs-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; cursor: pointer; font-weight: 600; }
+    #ecsPanel .ecs-body { padding: 4px 12px 12px 12px; border-top: 1px solid #dde4ee; }
+    #ecsPanel table { border-collapse: collapse; width: 100%; max-width: 640px; }
+    #ecsPanel th, #ecsPanel td { padding: 5px 8px; text-align: left; font-size: 13px; }
+    #ecsPanel th { color: #55657a; font-weight: 600; border-bottom: 1px solid #dde4ee; }
+    #ecsPanel .ecs-diff { color: #b45309; font-weight: 600; }
+    #ecsPanel .ecs-msg { margin-top: 8px; font-size: 13px; }
+    #ecsPanel .ecs-msg.ok { color: #166534; }
+    #ecsPanel .ecs-msg.warn { color: #b45309; }
+    #ecsPanel .ecs-msg.err { color: #b91c1c; }
+    #ecsPanel .ecs-btn { padding: 5px 14px; margin-right: 8px; border: 1px solid #1f4e8c; background: #1f4e8c; color: #fff; border-radius: 4px; cursor: pointer; }
+    #ecsPanel .ecs-btn.sec { background: #fff; color: #1f4e8c; }
+    #ecsPanel .ecs-btn[disabled] { opacity: .5; cursor: default; }
+    @@media print { #ecsPanel { display: none !important; } }
+&lt;/style&gt;
+
+&lt;div id=&quot;ecsPanel&quot; style=&quot;display:none;&quot;&gt;
+    &lt;div class=&quot;ecs-head&quot; id=&quot;ecsHead&quot;&gt;
+        &lt;span&gt;Cost settings for this estimate &lt;small id=&quot;ecsSummary&quot; style=&quot;font-weight:400;color:#55657a;&quot;&gt;&lt;/small&gt;&lt;/span&gt;
+        &lt;span id=&quot;ecsToggle&quot;&gt;&amp;#9660;&lt;/span&gt;
+    &lt;/div&gt;
+    &lt;div class=&quot;ecs-body&quot; id=&quot;ecsBody&quot; style=&quot;display:none;&quot;&gt;
+        &lt;table&gt;
+            &lt;thead&gt;
+                &lt;tr&gt;&lt;th style=&quot;width:70px;&quot;&gt;Include&lt;/th&gt;&lt;th&gt;Setting&lt;/th&gt;&lt;th&gt;Rate on this estimate&lt;/th&gt;&lt;th&gt;Rate in Settings now&lt;/th&gt;&lt;/tr&gt;
+            &lt;/thead&gt;
+            &lt;tbody id=&quot;ecsRows&quot;&gt;&lt;/tbody&gt;
+        &lt;/table&gt;
+        &lt;div style=&quot;margin-top:10px;&quot;&gt;
+            &lt;button type=&quot;button&quot; class=&quot;ecs-btn&quot; id=&quot;ecsSave&quot;&gt;Apply&lt;/button&gt;
+            &lt;button type=&quot;button&quot; class=&quot;ecs-btn sec&quot; id=&quot;ecsCancel&quot;&gt;Cancel&lt;/button&gt;
+            &lt;button type=&quot;button&quot; class=&quot;ecs-btn sec&quot; id=&quot;ecsUseCurrent&quot;&gt;Use current rates&lt;/button&gt;
+        &lt;/div&gt;
+        &lt;div class=&quot;ecs-msg&quot; id=&quot;ecsMsg&quot;&gt;&lt;/div&gt;
+    &lt;/div&gt;
+&lt;/div&gt;
+
+&lt;script type=&quot;text/javascript&quot;&gt;
+    (function () {
+        var estId    = &#x27;@ViewBag.PartNum&#x27;;
+        var estGrid  = &#x27;MakeVsBuyGrid&#x27;;
+        var getUrl   = &#x27;@Url.Action(&quot;GetEstimateSettings&quot;, &quot;TotalCost&quot;)&#x27;;
+        var saveUrl  = &#x27;@Url.Action(&quot;SaveEstimateSettings&quot;, &quot;TotalCost&quot;)&#x27;;
+        var rateUrl  = &#x27;@Url.Action(&quot;RefreshEstimateSettingsRates&quot;, &quot;TotalCost&quot;)&#x27;;
+
+        // key, label, flag, saved rate, current rate
+        var ROWS = [
+            { k: &#x27;Tax&#x27;,      label: &#x27;Tax rate (material)&#x27;,               inc: &#x27;IncludeTax&#x27;,      sv: &#x27;SavedTaxRate&#x27;,      cur: &#x27;CurTaxRate&#x27; },
+            { k: &#x27;Fringe&#x27;,   label: &#x27;Fringe&#x27;,                            inc: &#x27;IncludeFringe&#x27;,   sv: &#x27;SavedFringeRate&#x27;,   cur: &#x27;CurFringeRate&#x27; },
+            { k: &#x27;Benefit&#x27;,  label: &#x27;Benefit&#x27;,                           inc: &#x27;IncludeBenefit&#x27;,  sv: &#x27;SavedBenefitRate&#x27;,  cur: &#x27;CurBenefitRate&#x27; },
+            { k: &#x27;Overhead&#x27;, label: &#x27;Overhead&#x27;,                          inc: &#x27;IncludeOverhead&#x27;, sv: &#x27;SavedOverheadRate&#x27;, cur: &#x27;CurOverheadRate&#x27; },
+            { k: &#x27;Npa&#x27;,      label: &#x27;Non-productive adjustment&#x27;,         inc: &#x27;IncludeNpa&#x27;,      sv: &#x27;SavedNpaRate&#x27;,      cur: &#x27;CurNpaRate&#x27; }
+        ];
+
+        var state = null;
+        var busy = false;
+
+        function fmt(v) {
+            var n = Number(v);
+            return isNaN(n) ? &#x27;&#x27; : String(parseFloat(n.toFixed(6)));
+        }
+
+        function setMsg(text, cls) {
+            $(&#x27;#ecsMsg&#x27;).attr(&#x27;class&#x27;, &#x27;ecs-msg &#x27; + (cls || &#x27;&#x27;)).text(text || &#x27;&#x27;);
+        }
+
+        function rateDiffers(s, row) {
+            return Number(s[row.sv]) !== Number(s[row.cur]);
+        }
+
+        function summaryText(s) {
+            var off = [];
+            ROWS.forEach(function (r) {
+                if (r.k === &#x27;Npa&#x27; &amp;&amp; !s.NpaApplies) return;
+                if (!s[r.inc]) off.push(r.k);
+            });
+            var txt = off.length ? &#x27; - excluded: &#x27; + off.join(&#x27;, &#x27;) : &#x27; - all included&#x27;;
+            var stale = ROWS.some(function (r) { return (r.k !== &#x27;Npa&#x27; || s.NpaApplies) &amp;&amp; rateDiffers(s, r); });
+            if (stale) txt += &#x27; - rates differ from Settings&#x27;;
+            return txt;
+        }
+
+        function renderPanel(s) {
+            state = s;
+            var $rows = $(&#x27;#ecsRows&#x27;).empty();
+            ROWS.forEach(function (r) {
+                if (r.k === &#x27;Npa&#x27; &amp;&amp; !s.NpaApplies) return;
+                var differs = rateDiffers(s, r);
+                var $tr = $(&#x27;&lt;tr/&gt;&#x27;);
+                var $cb = $(&#x27;&lt;input type=&quot;checkbox&quot;/&gt;&#x27;).attr(&#x27;data-key&#x27;, r.inc).prop(&#x27;checked&#x27;, !!s[r.inc]).prop(&#x27;disabled&#x27;, !s.CanEdit);
+                $(&#x27;&lt;td/&gt;&#x27;).append($cb).appendTo($tr);
+                $(&#x27;&lt;td/&gt;&#x27;).text(r.label).appendTo($tr);
+                $(&#x27;&lt;td/&gt;&#x27;).text(fmt(s[r.sv])).appendTo($tr);
+                $(&#x27;&lt;td/&gt;&#x27;).toggleClass(&#x27;ecs-diff&#x27;, differs).text(fmt(s[r.cur]) + (differs ? &#x27;  (changed)&#x27; : &#x27;&#x27;)).appendTo($tr);
+                $rows.append($tr);
+            });
+            $(&#x27;#ecsUseCurrent&#x27;).prop(&#x27;disabled&#x27;, !s.CanEdit);
+            updateDirty();
+            $(&#x27;#ecsSummary&#x27;).text(summaryText(s));
+            $(&#x27;#ecsPanel&#x27;).show();
+            if (typeof window.ecsAnnotate === &#x27;function&#x27;) window.ecsAnnotate();
+        }
+
+        // Apply / Cancel are enabled only while a checkbox differs from the saved value.
+        function isDirty() {
+            if (!state || !state.CanEdit) return false;
+            return ROWS.some(function (r) {
+                var $c = $(&#x27;#ecsRows input[data-key=&quot;&#x27; + r.inc + &#x27;&quot;]&#x27;);
+                return $c.length &amp;&amp; $c.is(&#x27;:checked&#x27;) !== !!state[r.inc];
+            });
+        }
+
+        function updateDirty() {
+            var d = isDirty();
+            $(&#x27;#ecsSave, #ecsCancel&#x27;).prop(&#x27;disabled&#x27;, !d);
+            if (d) setMsg(&#x27;Changes not applied yet.&#x27;, &#x27;warn&#x27;);
+        }
+
+        function collect() {
+            var p = { Id: estId, GridType: estGrid, Ver: state ? state.Ver : 0 };
+            ROWS.forEach(function (r) {
+                var $c = $(&#x27;#ecsRows input[data-key=&quot;&#x27; + r.inc + &#x27;&quot;]&#x27;);
+                p[r.inc] = $c.length ? $c.is(&#x27;:checked&#x27;) : !!(state &amp;&amp; state[r.inc]);
+            });
+            return p;
+        }
+
+        function reloadReport() {
+            if (typeof window.fetchTotalCostData === &#x27;function&#x27;) window.fetchTotalCostData();
+        }
+
+        function load(afterConflict) {
+            $.ajax({ url: getUrl, type: &#x27;GET&#x27;, dataType: &#x27;json&#x27;, cache: false, data: { id: estId, gridType: estGrid } })
+                .done(function (s) {
+                    if (isDirty() &amp;&amp; state.Ver === s.Ver) return; // keep unapplied ticks
+                    var changed = state &amp;&amp; (state.Ver !== s.Ver ||
+                        ROWS.some(function (r) { return Number(state[r.sv]) !== Number(s[r.sv]); }));
+                    renderPanel(s);
+                    if (changed &amp;&amp; !afterConflict) {
+                        setMsg(&#x27;Settings for this estimate changed. The cost data was refreshed.&#x27;, &#x27;warn&#x27;);
+                        reloadReport();
+                    }
+                })
+                .fail(function () { $(&#x27;#ecsPanel&#x27;).hide(); });
+        }
+
+        function post(url, okText) {
+            if (busy || !state) return;
+            busy = true;
+            setMsg(&#x27;Applying...&#x27;, &#x27;&#x27;);
+            $.ajax({ url: url, type: &#x27;POST&#x27;, dataType: &#x27;json&#x27;, data: collect() })
+                .done(function () {
+                    busy = false;
+                    state = null; // next load is the new baseline, not an external change
+                    $.ajax({ url: getUrl, type: &#x27;GET&#x27;, dataType: &#x27;json&#x27;, cache: false, data: { id: estId, gridType: estGrid } })
+                        .done(function (s) { renderPanel(s); setMsg(okText, &#x27;ok&#x27;); reloadReport(); });
+                })
+                .fail(function (xhr) {
+                    busy = false;
+                    if (xhr.status === 409) {
+                        setMsg(xhr.responseText || &#x27;These settings were changed by someone else. The latest values have been loaded.&#x27;, &#x27;err&#x27;);
+                        load(true);
+                    } else if (xhr.status === 403) {
+                        setMsg(&#x27;You do not have permission to change these settings.&#x27;, &#x27;err&#x27;);
+                    } else {
+                        setMsg(&#x27;Could not apply the settings. Please try again.&#x27;, &#x27;err&#x27;);
+                    }
+                });
+        }
+
+        // Marks lines of the printed report whose setting is excluded. Safe to call repeatedly.
+        window.ecsAnnotate = function () {
+            if (!state) return;
+            var excl = function (label) {
+                var t = $.trim(label).toLowerCase();
+                if (t.indexOf(&#x27;labour overhead&#x27;) === 0) return !state.IncludeOverhead;
+                if (t.indexOf(&#x27;fringe&#x27;) === 0)          return !state.IncludeFringe &amp;&amp; !state.IncludeBenefit;
+                if (t.indexOf(&#x27;tax total&#x27;) === 0 || t.indexOf(&#x27;total tax&#x27;) === 0) return !state.IncludeTax;
+                return false;
+            };
+            $(&#x27;#pages .line .a&#x27;).each(function () {
+                var $a = $(this);
+                if ($a.find(&#x27;.ecs-excl&#x27;).length) return;
+                if (excl($a.text())) $a.append(&#x27; &lt;small class=&quot;ecs-excl&quot;&gt;(excluded)&lt;/small&gt;&#x27;);
+            });
+        };
+
+        $(&#x27;#ecsHead&#x27;).off(&#x27;click.ecs&#x27;).on(&#x27;click.ecs&#x27;, function () {
+            var $b = $(&#x27;#ecsBody&#x27;);
+            $b.toggle();
+            $(&#x27;#ecsToggle&#x27;).html($b.is(&#x27;:visible&#x27;) ? &#x27;&amp;#9650;&#x27; : &#x27;&amp;#9660;&#x27;);
+        });
+        $(&#x27;#ecsSave&#x27;).off(&#x27;click.ecs&#x27;).on(&#x27;click.ecs&#x27;, function () { post(saveUrl, &#x27;Applied. Cost data refreshed.&#x27;); });
+        $(&#x27;#ecsRows&#x27;).off(&#x27;change.ecs&#x27;).on(&#x27;change.ecs&#x27;, &#x27;input[type=checkbox]&#x27;, function () {
+            updateDirty();
+            if (!isDirty()) setMsg(&#x27;&#x27;, &#x27;&#x27;);
+        });
+        $(&#x27;#ecsCancel&#x27;).off(&#x27;click.ecs&#x27;).on(&#x27;click.ecs&#x27;, function () {
+            if (state) { renderPanel(state); setMsg(&#x27;&#x27;, &#x27;&#x27;); }
+        });
+        $(&#x27;#ecsUseCurrent&#x27;).off(&#x27;click.ecs&#x27;).on(&#x27;click.ecs&#x27;, function () {
+            if (window.confirm(&#x27;Copy the current Settings rates onto this estimate? The estimate totals will change.&#x27;)) {
+                post(rateUrl, &#x27;Current rates applied. Cost data refreshed.&#x27;);
+            }
+        });
+
+        // Pick up changes made by a Super Admin or another user: on return to the tab and once a minute.
+        $(document).off(&#x27;visibilitychange.ecs&#x27;).on(&#x27;visibilitychange.ecs&#x27;, function () {
+            if (!document.hidden &amp;&amp; !busy) load(false);
+        });
+        if (window.__ecsTimer) window.clearInterval(window.__ecsTimer);
+        window.__ecsTimer = window.setInterval(function () {
+            if (!document.hidden &amp;&amp; !busy &amp;&amp; $(&#x27;#ecsPanel&#x27;).length) load(false);
+        }, 60000);
+
+        load(true);
+    })();
+&lt;/script&gt;
+</pre><div class="why">WHY: Panel + CSS + inline JavaScript (Apply / Cancel / Use current rates)</div></section><section class="chg" id="c7"><h3>CHANGE 7: JavaScript - CESDEV\Views\Shared\_MakeVsBuy_FullEstimateReportPdf.cshtml</h3><div class="op">OP: <b>ADD_AFTER</b></div><div class="lbl">ANCHOR (verbatim) - starts at line 972 of the original file<button onclick="cp('ca7',this)">Copy</button></div><pre id="ca7">        $(&#x27;#pages&#x27;).html(out);</pre><div class="lbl">CODE<button onclick="cp('cc7',this)">Copy</button></div><pre id="cc7">        if (window.ecsAnnotate) { window.ecsAnnotate(); }</pre><div class="why">WHY: Marks excluded lines after each render</div></section><section class="chg" id="c8"><h3>CHANGE 8: JavaScript - CESDEV\Views\Shared\_MakeVsBuy_FullEstimateReportPdf.cshtml</h3><div class="op">OP: <b>MODIFY</b></div><div class="lbl">ANCHOR (verbatim) - starts at line 864 of the original file<button onclick="cp('ca8',this)">Copy</button></div><pre id="ca8">        var labourTotal = labourAll - overhead;</pre><div class="lbl">CODE<button onclick="cp('cc8',this)">Copy</button></div><pre id="cc8">        var fringeBen = num(d.BlendedFringeBenefitCost);   // 0 unless Fringe/Benefit are included for this estimate
+        var labourTotal = labourAll - overhead - fringeBen;</pre><div class="why">WHY: Keep Labour Total unchanged when Fringe/Benefit are switched on</div></section><section class="chg" id="c9"><h3>CHANGE 9: JavaScript - CESDEV\Views\Shared\_MakeVsBuy_FullEstimateReportPdf.cshtml</h3><div class="op">OP: <b>ADD_AFTER</b></div><div class="lbl">ANCHOR (verbatim) - starts at line 889 of the original file<button onclick="cp('ca9',this)">Copy</button></div><pre id="ca9">               &#x27;&lt;div class=&quot;line&quot;&gt;&lt;span class=&quot;a&quot;&gt;Labour Total (Incl. Non Productive Adj.):&lt;/span&gt;&lt;span class=&quot;n&quot;&gt;&#x27; + money(labourTotal) + &#x27;&lt;/span&gt;&lt;/div&gt;&#x27; +</pre><div class="lbl">CODE<button onclick="cp('cc9',this)">Copy</button></div><pre id="cc9">                 (fringeBen ? &#x27;&lt;div class=&quot;line&quot;&gt;&lt;span class=&quot;a&quot;&gt;Fringe &amp;amp; Benefits&lt;/span&gt;&lt;span class=&quot;n&quot;&gt;&#x27; + money(fringeBen) + &#x27;&lt;/span&gt;&lt;/div&gt;&#x27; : &#x27;&#x27;) +</pre><div class="why">WHY: Shows a Fringe &amp; Benefits line only when it is non-zero</div></section>
+
+<h2>Step 4. Build and test (DEV)</h2>
+<ol>
+<li>Before step 3, note Labour Total, Overhead, Tax and Total Cost for two existing Make vs Buy estimates. After the build they must be identical.</li>
+<li>Untick Overhead (nothing happens yet), click <b>Apply</b>: the report redraws, Overhead is 0.00 with "(excluded)", and Total Cost drops by that amount. Untick again and click <b>Cancel</b>: nothing is saved.</li>
+<li>Untick Tax, Apply: tax is 0.00 and the with-tax total equals the excluding-tax total.</li>
+<li>Tick Fringe and Benefit, Apply: a "Fringe &amp; Benefits" line appears; Labour Total is unchanged.</li>
+<li>Change OVERHEAD in Administration &gt; Change Settings. An existing estimate keeps its totals and shows the Settings rate as "(changed)". Click <b>Use current rates</b>: its rate and totals update.</li>
+<li>Create a new estimate, then change OVERHEAD again: the new estimate keeps the rate it was created with.</li>
+<li>Open one estimate in two browsers, Apply in one then the other: the second shows "changed by someone else".</li>
+<li>As role 4 the controls are disabled; a direct POST returns 403.</li>
+<li>Copy an estimate (it gets default ticks and today's rates) and archive an estimate (works as before).</li>
+</ol>
+
+<h2>Step 5. Show the business, then ask the questions</h2>
+<ul>
+<li>Demo the panel first. Then ask: copy (should a copy keep the source's ticks and rates?), archive (should the archive record the ticks and rates?), the defaults for Fringe and Benefit on new estimates, and whether existing estimates stay frozen (what the backfill did) or follow Settings. The full list is in <code>MvB_Minimal_Changes.html</code> (Q1 to Q7), and the review pages are in <code>MvB_CostSettings_Business_Review.html</code>.</li>
+<li>Only after Q1 and Q2 are answered, run step 6. Hold it until then.</li>
+</ul>
+<h2>Step 6. Optional, after Q1 and Q2: copy keeps the source's ticks</h2>
+<p>Full <code>ALTER PROCEDURE</code> for <code>SBCES.CopyMbEstimate</code>. It adds one <code>UPDATE</code> so a copy keeps the include/exclude ticks of the source (rates on the copy are today's Settings rates, from the trigger). It stops by itself if step 1 has not been run. DBA: compare with the live procedure first (<code>EXEC sp_helptext 'SBCES.CopyMbEstimate'</code>).</p>
+<div class="lbl">MvB_CopyMbEstimate_Alter.sql (full script)<button onclick="cp('alt',this)">Copy</button></div><pre id="alt">/* ============================================================================
+   MvB_CopyMbEstimate_Alter.sql   (Make vs Buy cost settings, step 2 of 2)
+   Full ALTER of SBCES.CopyMbEstimate. The only difference from the current
+   procedure is the block marked &quot;6b&quot; (new UPDATE after the MbList insert).
+   PREREQUISITE: MvB_CostSettings_Install.sql has been run (it adds the
+   Include* columns to SBCES.MbList). This script stops if they are missing.
+   DBA: the source below is the procedure as it appears in CESDatabaseSchema.sql
+   (script date 12/1/2026). Compare it with the live procedure first
+   (EXEC sp_helptext &#x27;SBCES.CopyMbEstimate&#x27;) and keep any later differences.
+   To undo: run MvB_CopyMbEstimate_Revert.sql.
+   ============================================================================ */
+IF COL_LENGTH(&#x27;SBCES.MbList&#x27;, &#x27;IncludeTax&#x27;) IS NULL
+BEGIN
+    RAISERROR(&#x27;Run MvB_CostSettings_Install.sql first: SBCES.MbList.IncludeTax does not exist.&#x27;, 16, 1);
+    SET NOEXEC ON;
+END
+GO
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER PROCEDURE [SBCES].[CopyMbEstimate]
+(
+    @viMbNumber        VARCHAR(50),
+    @viKeyword         VARCHAR(100),
+    @viRebuildNumber   VARCHAR(50),
+    @viEnteredBy       VARCHAR(50),
+    @voRetVal          INT OUTPUT
+)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    ------------------------------------------------------------------------
+    -- Return value
+    ------------------------------------------------------------------------
+    DECLARE @ret INT = 0;
+
+    ------------------------------------------------------------------------
+    -- Variables used to generate the new MB number
+    ------------------------------------------------------------------------
+    DECLARE @viNewMbNumber VARCHAR(50);
+    DECLARE @Prefix        VARCHAR(10);
+    DECLARE @NextNumber    INT;
+
+    ------------------------------------------------------------------------
+    -- Used to capture the incremented sequence value
+    ------------------------------------------------------------------------
+    DECLARE @SequenceResult TABLE
+    (
+        LastNumber INT
+    );
+
+    PRINT &#x27;CopyMbEstimate: START&#x27;;
+    PRINT &#x27;  viMbNumber      = &#x27; + ISNULL(@viMbNumber, &#x27;&lt;NULL&gt;&#x27;);
+    PRINT &#x27;  viKeyword       = &#x27; + ISNULL(@viKeyword, &#x27;&lt;NULL&gt;&#x27;);
+    PRINT &#x27;  viRebuildNumber = &#x27; + ISNULL(@viRebuildNumber, &#x27;&lt;NULL&gt;&#x27;);
+    PRINT &#x27;  viEnteredBy     = &#x27; + ISNULL(@viEnteredBy, &#x27;&lt;NULL&gt;&#x27;);
+
+    BEGIN TRY
+
+        --------------------------------------------------------------------
+        -- Start transaction
+        --------------------------------------------------------------------
+        BEGIN TRAN;
+
+        --------------------------------------------------------------------
+        -- 1. Validate source MB number
+        --------------------------------------------------------------------
+        IF NULLIF(LTRIM(RTRIM(@viMbNumber)), &#x27;&#x27;) IS NULL
+        BEGIN
+            RAISERROR(&#x27;SOURCE_MB_NUMBER_REQUIRED&#x27;, 16, 1);
+        END;
+
+        --------------------------------------------------------------------
+        -- MB number must contain at least the 3-character prefix
+        --------------------------------------------------------------------
+        IF LEN(LTRIM(RTRIM(@viMbNumber))) &lt; 3
+        BEGIN
+            RAISERROR(&#x27;INVALID_MB_NUMBER_PREFIX&#x27;, 16, 1);
+        END;
+
+        --------------------------------------------------------------------
+        -- 2. Extract first 3 characters from the existing MB number
+        --
+        -- Examples:
+        --     MBD000047 -&gt; MBD
+        --     MBH000021 -&gt; MBH
+        --------------------------------------------------------------------
+        SET @Prefix = UPPER(LEFT(LTRIM(RTRIM(@viMbNumber)), 3));
+
+        PRINT &#x27;  Derived Prefix = &#x27; + ISNULL(@Prefix, &#x27;&lt;NULL&gt;&#x27;);
+
+        --------------------------------------------------------------------
+        -- 3. Verify that the source MB exists
+        --
+        -- Do this BEFORE incrementing the sequence.
+        --------------------------------------------------------------------
+        IF NOT EXISTS
+        (
+            SELECT 1
+            FROM SBCES.MbList
+            WHERE MbNumber = @viMbNumber
+        )
+        BEGIN
+            RAISERROR(&#x27;NO_DATA_FOUND_MBLIST&#x27;, 16, 1);
+        END;
+
+        --------------------------------------------------------------------
+        -- 4. Increment MBPrefixSequence safely
+        --
+        -- Example:
+        --
+        -- Before:
+        --     MBD | 47
+        --
+        -- After:
+        --     MBD | 48
+        --
+        -- The NEW value (48) is captured into @NextNumber.
+        --
+        -- UPDLOCK + HOLDLOCK prevents concurrent executions from obtaining
+        -- the same sequence number.
+        --------------------------------------------------------------------
+        PRINT &#x27;Updating SBCES.MBPrefixSequence...&#x27;;
+
+        UPDATE seq
+            SET LastNumber = LastNumber + 1
+            OUTPUT inserted.LastNumber
+                INTO @SequenceResult (LastNumber)
+        FROM SBCES.MBPrefixSequence AS seq WITH (UPDLOCK, HOLDLOCK)
+        WHERE seq.PrefixCode = @Prefix;
+
+        IF @@ROWCOUNT = 0
+        BEGIN
+            RAISERROR(&#x27;MB_PREFIX_NOT_FOUND&#x27;, 16, 1);
+        END;
+
+        --------------------------------------------------------------------
+        -- Get the new sequence number
+        --------------------------------------------------------------------
+        SELECT TOP (1)
+            @NextNumber = LastNumber
+        FROM @SequenceResult;
+
+        --------------------------------------------------------------------
+        -- 5. Generate the new MB number
+        --
+        -- Prefix + 6 digit zero-padded sequence
+        --
+        -- Example:
+        --     MBD + 48 = MBD000048
+        --     MBH + 23 = MBH000023
+        --------------------------------------------------------------------
+        SET @viNewMbNumber =
+            @Prefix
+            + RIGHT(
+                &#x27;000000&#x27; + CAST(@NextNumber AS VARCHAR(6)),
+                6
+              );
+
+        PRINT &#x27;  Generated viNewMbNumber = &#x27; + @viNewMbNumber;
+
+        --------------------------------------------------------------------
+        -- Safety check
+        --------------------------------------------------------------------
+        IF LEN(@viNewMbNumber) &gt; 25
+        BEGIN
+            RAISERROR(&#x27;GENERATED_MB_NUMBER_TOO_LONG&#x27;, 16, 1);
+        END;
+
+        --------------------------------------------------------------------
+        -- 6. Copy the main information for the MB estimate (MbList)
+        --------------------------------------------------------------------
+        PRINT &#x27;Inserting into SBCES.MbList...&#x27;;
+
+        INSERT INTO SBCES.MbList
+        (
+            mbNumber,
+            keyword,
+            description,
+            busType,
+            numBusComp,
+            vendorPartNum,
+            buyCode,
+            rebuildCode,
+            coreCode,
+            annualUsage,
+            benchNumber,
+            sampleProvided,
+            recommendation,
+            remanCost,
+            externalCost,
+            buyNewCost,
+            internalCost,
+            sopNumber,
+            coreCost,
+            jobNumber,
+            dateOpened,
+            readManualNewPrice
+        )
+        SELECT
+            @viNewMbNumber,
+            UPPER(ISNULL(@viKeyword, &#x27; &#x27;)),
+            description,
+            busType,
+            numBusComp,
+            vendorPartNum,
+            buyCode,
+            UPPER(ISNULL(@viRebuildNumber, &#x27; &#x27;)),
+            coreCode,
+            annualUsage,
+            benchNumber,
+            sampleProvided,
+            recommendation,
+            remanCost,
+            externalCost,
+            buyNewCost,
+            internalCost,
+            sopNumber,
+            coreCost,
+            jobNumber,
+            GETDATE(),
+            readManualNewPrice
+        FROM SBCES.MbList
+        WHERE mbNumber = @viMbNumber;
+
+        IF @@ROWCOUNT = 0
+        BEGIN
+            RAISERROR(&#x27;NO_DATA_FOUND_MBLIST&#x27;, 16, 1);
+        END;
+
+        PRINT &#x27;  Rows inserted into MbList: &#x27;
+            + CAST(@@ROWCOUNT AS VARCHAR(20));
+
+        --------------------------------------------------------------------
+        -- 6b. Cost settings (Make vs Buy include/exclude choices)
+        --     The copy keeps the include/exclude choices of the source
+        --     estimate. The rates are the CURRENT Settings rates: the AFTER
+        --     INSERT trigger on SBCES.MbList has already saved them on the
+        --     new row.
+        --------------------------------------------------------------------
+        UPDATE N
+        SET    N.IncludeTax      = S.IncludeTax,
+               N.IncludeFringe   = S.IncludeFringe,
+               N.IncludeBenefit  = S.IncludeBenefit,
+               N.IncludeOverhead = S.IncludeOverhead,
+               N.IncludeNpa      = S.IncludeNpa
+        FROM   SBCES.MbList N
+               INNER JOIN SBCES.MbList S ON S.mbNumber = @viMbNumber
+        WHERE  N.mbNumber = @viNewMbNumber;
+
+
+        --------------------------------------------------------------------
+        -- 7. Add Non Stock Coded Parts
+        --    (NscPartsUsed)
+        --------------------------------------------------------------------
+        PRINT &#x27;Inserting into SBCES.NscPartsUsed...&#x27;;
+
+        INSERT INTO SBCES.NscPartsUsed
+        (
+            origSuppNum,
+            origSupplierName,
+            costCentre,
+            percentUsage,
+            enteredBy,
+            dateEntered,
+            lastModifiedBy,
+            lastModifiedDate,
+            linkCode,
+            qtyReqd,
+            cost,
+            linkType,
+            coreCost,
+            id
+        )
+        SELECT
+            origSuppNum,
+            origSupplierName,
+            costCentre,
+            percentUsage,
+            UPPER(ISNULL(@viEnteredBy, &#x27; &#x27;)),
+            GETDATE(),
+            UPPER(ISNULL(@viEnteredBy, &#x27; &#x27;)),
+            GETDATE(),
+            @viNewMbNumber,
+            qtyReqd,
+            cost,
+            &#x27;MB&#x27;,
+            coreCost,
+            id
+        FROM SBCES.NscPartsUsed
+        WHERE linkCode = @viMbNumber
+          AND linkType = &#x27;MB&#x27;;
+
+        PRINT &#x27;  Rows inserted into NscPartsUsed: &#x27;
+            + CAST(@@ROWCOUNT AS VARCHAR(20));
+
+        --------------------------------------------------------------------
+        -- 8. Add Stock Coded and Rebuilt Parts
+        --    (ScPartsUsed)
+        --------------------------------------------------------------------
+        PRINT &#x27;Inserting into SBCES.ScPartsUsed...&#x27;;
+
+        INSERT INTO SBCES.ScPartsUsed
+        (
+            mmsStockCode,
+            costCentre,
+            percentUsage,
+            EnteredBy,
+            dateEntered,
+            lastModifiedBy,
+            lastModifiedDate,
+            linkCode,
+            qtyReqd,
+            rebPartCost,
+            mmsRebuiltCode,
+            rebuiltPart,
+            linkType,
+            coreCost,
+            mmsCost,
+            oemCost
+        )
+        SELECT
+            mmsStockCode,
+            costCentre,
+            percentUsage,
+            UPPER(ISNULL(@viEnteredBy, &#x27; &#x27;)),
+            GETDATE(),
+            UPPER(ISNULL(@viEnteredBy, &#x27; &#x27;)),
+            GETDATE(),
+            @viNewMbNumber,
+            qtyReqd,
+            rebPartCost,
+            mmsRebuiltCode,
+            rebuiltPart,
+            &#x27;MB&#x27;,
+            coreCost,
+            mmsCost,
+            oemCost
+        FROM SBCES.ScPartsUsed
+        WHERE linkCode = @viMbNumber
+          AND linkType = &#x27;MB&#x27;;
+
+        PRINT &#x27;  Rows inserted into ScPartsUsed: &#x27;
+            + CAST(@@ROWCOUNT AS VARCHAR(20));
+
+        --------------------------------------------------------------------
+        -- 9. Add Labour
+        --    (EmployeeLabour)
+        --------------------------------------------------------------------
+        PRINT &#x27;Inserting into SBCES.EmployeeLabour...&#x27;;
+
+        INSERT INTO SBCES.EmployeeLabour
+        (
+            labourDefn,
+            dateEntered,
+            linkNumber,
+            typeId,
+            costCentre,
+            [task],
+            labourType,
+            usage,
+            hrsReqd,
+            adjHrs,
+            dateRevised,
+            timeAddition,
+            rebuiltPartNum,
+            lastModifiedBy
+        )
+        SELECT
+            labourDefn,
+            GETDATE(),
+            @viNewMbNumber,
+            &#x27;MB&#x27;,
+            costCentre,
+            [task],
+            labourType,
+            usage,
+            hrsReqd,
+            adjHrs,
+            GETDATE(),
+            timeAddition,
+            rebuiltPartNum,
+            UPPER(ISNULL(@viEnteredBy, &#x27; &#x27;))
+        FROM SBCES.EmployeeLabour
+        WHERE linkNumber = @viMbNumber
+          AND typeId = &#x27;MB&#x27;;
+
+        PRINT &#x27;  Rows inserted into EmployeeLabour: &#x27;
+            + CAST(@@ROWCOUNT AS VARCHAR(20));
+
+        --------------------------------------------------------------------
+        -- 10. Add Bus List
+        --     (MbListOfBuses)
+        --------------------------------------------------------------------
+        PRINT &#x27;Inserting into SBCES.MbListOfBuses...&#x27;;
+
+        INSERT INTO SBCES.MbListOfBuses
+        (
+            mbNumber,
+            listId
+        )
+        SELECT
+            @viNewMbNumber,
+            listId
+        FROM SBCES.MbListOfBuses
+        WHERE mbNumber = @viMbNumber;
+
+        PRINT &#x27;  Rows inserted into MbListOfBuses: &#x27;
+            + CAST(@@ROWCOUNT AS VARCHAR(20));
+
+        --------------------------------------------------------------------
+        -- 11. Everything succeeded
+        --
+        -- This commits:
+        --   a) MBPrefixSequence increment
+        --   b) MbList insert
+        --   c) NscPartsUsed inserts
+        --   d) ScPartsUsed inserts
+        --   e) EmployeeLabour inserts
+        --   f) MbListOfBuses inserts
+        --
+        -- If anything failed above, the CATCH block rolls everything back.
+        --------------------------------------------------------------------
+        COMMIT TRAN;
+
+        SET @voRetVal = 0;
+        SET @ret = 0;
+
+        PRINT &#x27;CopyMbEstimate: SUCCESS&#x27;;
+        PRINT &#x27;  Prefix         = &#x27; + @Prefix;
+        PRINT &#x27;  New MB Number  = &#x27; + @viNewMbNumber;
+        PRINT &#x27;  LastNumber     = &#x27; + CAST(@NextNumber AS VARCHAR(20));
+        PRINT &#x27;  voRetVal       = 0&#x27;;
+
+        RETURN @ret;
+    END TRY
+
+    BEGIN CATCH
+
+        --------------------------------------------------------------------
+        -- Roll back the entire operation, including MBPrefixSequence
+        --------------------------------------------------------------------
+        IF XACT_STATE() &lt;&gt; 0
+        BEGIN
+            ROLLBACK TRAN;
+        END;
+
+        DECLARE @errNum INT =
+            ERROR_NUMBER();
+
+        DECLARE @errMsg NVARCHAR(4000) =
+            ERROR_MESSAGE();
+
+        DECLARE @errLine INT =
+            ERROR_LINE();
+
+        DECLARE @errProc NVARCHAR(256) =
+            ERROR_PROCEDURE();
+
+        PRINT &#x27;CopyMbEstimate: ERROR&#x27;;
+        PRINT &#x27;  ErrorNumber   = &#x27; + CAST(@errNum AS VARCHAR(20));
+        PRINT &#x27;  ErrorLine     = &#x27; + CAST(@errLine AS VARCHAR(20));
+        PRINT &#x27;  ErrorProcedure= &#x27; + ISNULL(@errProc, &#x27;&lt;NULL&gt;&#x27;);
+        PRINT &#x27;  ErrorMessage  = &#x27; + ISNULL(@errMsg, &#x27;&lt;NULL&gt;&#x27;);
+
+        --------------------------------------------------------------------
+        -- Map to existing Oracle-style return codes
+        --------------------------------------------------------------------
+        IF @errMsg LIKE &#x27;NO_DATA_FOUND_MBLIST%&#x27;
+        BEGIN
+            SET @voRetVal = -146;
+            SET @ret = -1;
+        END
+        ELSE IF @errMsg LIKE &#x27;MB_PREFIX_NOT_FOUND%&#x27;
+        BEGIN
+            SET @voRetVal = -149;
+            SET @ret = -1;
+        END
+        ELSE IF @errMsg LIKE &#x27;SOURCE_MB_NUMBER_REQUIRED%&#x27;
+        BEGIN
+            SET @voRetVal = -150;
+            SET @ret = -1;
+        END
+        ELSE IF @errMsg LIKE &#x27;INVALID_MB_NUMBER_PREFIX%&#x27;
+        BEGIN
+            SET @voRetVal = -151;
+            SET @ret = -1;
+        END
+        ELSE IF @errMsg LIKE &#x27;GENERATED_MB_NUMBER_TOO_LONG%&#x27;
+        BEGIN
+            SET @voRetVal = -152;
+            SET @ret = -1;
+        END
+        ELSE IF @errNum IN (2601, 2627)
+        BEGIN
+            -- Duplicate key / unique index
+            SET @voRetVal = -147;
+            SET @ret = -1;
+        END
+        ELSE
+        BEGIN
+            -- OTHERS
+            SET @voRetVal = -148;
+            SET @ret = -1;
+        END;
+
+        PRINT &#x27;CopyMbEstimate: FAILURE&#x27;;
+        PRINT &#x27;  voRetVal = &#x27; + CAST(@voRetVal AS VARCHAR(20));
+
+        RETURN @ret;
+    END CATCH;
+END;
+GO
+SET NOEXEC OFF;
+GO
+</pre>
+<p><b>If the business says existing estimates must keep following Settings</b> (no freeze), run the rollback below and use the minimal pack instead. Re-running the backfill is not needed for any other path.</p>
+
+<h1 style="margin-top:36px">Section 2. Roll back: SQL only</h1>
+<div class="note"><b>When to use:</b> the business does not want this, or you want to start again with the minimal pack. <b>Order:</b> if the Section 1 application changes are not applied yet (today's situation), run this script alone. If they are applied, revert them first (<code>MvB_CostSettings_Reversal.html</code>), because the app would fail without the columns. If step 6 was run, run 2a first; the guard at the top of this script stops with a list if any procedure still uses the feature.</div>
+<div class="note"><b>Effect:</b> the database goes back to exactly its pre-install shape. The saved rates and ticks are deleted. Nothing in the existing columns or rows changes, and no total changes, because the app never used the new columns.</div>
+<h3>2a. Only if step 6 was run: revert the copy procedure first</h3>
+<div class="lbl">MvB_CopyMbEstimate_Revert.sql (full script)<button onclick="cp('rev',this)">Copy</button></div><pre id="rev">/* ============================================================================
+   MvB_CopyMbEstimate_Revert.sql
+   Full ALTER of SBCES.CopyMbEstimate back to the version WITHOUT the cost
+   settings block (as in CESDatabaseSchema.sql, script date 12/1/2026).
+   Run this BEFORE MvB_CostSettings_Reversal.sql. DBA: if the live procedure
+   differed from that script before this change, use your own backup of it.
+   ============================================================================ */
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+ALTER PROCEDURE [SBCES].[CopyMbEstimate]
+(
+    @viMbNumber        VARCHAR(50),
+    @viKeyword         VARCHAR(100),
+    @viRebuildNumber   VARCHAR(50),
+    @viEnteredBy       VARCHAR(50),
+    @voRetVal          INT OUTPUT
+)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    ------------------------------------------------------------------------
+    -- Return value
+    ------------------------------------------------------------------------
+    DECLARE @ret INT = 0;
+
+    ------------------------------------------------------------------------
+    -- Variables used to generate the new MB number
+    ------------------------------------------------------------------------
+    DECLARE @viNewMbNumber VARCHAR(50);
+    DECLARE @Prefix        VARCHAR(10);
+    DECLARE @NextNumber    INT;
+
+    ------------------------------------------------------------------------
+    -- Used to capture the incremented sequence value
+    ------------------------------------------------------------------------
+    DECLARE @SequenceResult TABLE
+    (
+        LastNumber INT
+    );
+
+    PRINT &#x27;CopyMbEstimate: START&#x27;;
+    PRINT &#x27;  viMbNumber      = &#x27; + ISNULL(@viMbNumber, &#x27;&lt;NULL&gt;&#x27;);
+    PRINT &#x27;  viKeyword       = &#x27; + ISNULL(@viKeyword, &#x27;&lt;NULL&gt;&#x27;);
+    PRINT &#x27;  viRebuildNumber = &#x27; + ISNULL(@viRebuildNumber, &#x27;&lt;NULL&gt;&#x27;);
+    PRINT &#x27;  viEnteredBy     = &#x27; + ISNULL(@viEnteredBy, &#x27;&lt;NULL&gt;&#x27;);
+
+    BEGIN TRY
+
+        --------------------------------------------------------------------
+        -- Start transaction
+        --------------------------------------------------------------------
+        BEGIN TRAN;
+
+        --------------------------------------------------------------------
+        -- 1. Validate source MB number
+        --------------------------------------------------------------------
+        IF NULLIF(LTRIM(RTRIM(@viMbNumber)), &#x27;&#x27;) IS NULL
+        BEGIN
+            RAISERROR(&#x27;SOURCE_MB_NUMBER_REQUIRED&#x27;, 16, 1);
+        END;
+
+        --------------------------------------------------------------------
+        -- MB number must contain at least the 3-character prefix
+        --------------------------------------------------------------------
+        IF LEN(LTRIM(RTRIM(@viMbNumber))) &lt; 3
+        BEGIN
+            RAISERROR(&#x27;INVALID_MB_NUMBER_PREFIX&#x27;, 16, 1);
+        END;
+
+        --------------------------------------------------------------------
+        -- 2. Extract first 3 characters from the existing MB number
+        --
+        -- Examples:
+        --     MBD000047 -&gt; MBD
+        --     MBH000021 -&gt; MBH
+        --------------------------------------------------------------------
+        SET @Prefix = UPPER(LEFT(LTRIM(RTRIM(@viMbNumber)), 3));
+
+        PRINT &#x27;  Derived Prefix = &#x27; + ISNULL(@Prefix, &#x27;&lt;NULL&gt;&#x27;);
+
+        --------------------------------------------------------------------
+        -- 3. Verify that the source MB exists
+        --
+        -- Do this BEFORE incrementing the sequence.
+        --------------------------------------------------------------------
+        IF NOT EXISTS
+        (
+            SELECT 1
+            FROM SBCES.MbList
+            WHERE MbNumber = @viMbNumber
+        )
+        BEGIN
+            RAISERROR(&#x27;NO_DATA_FOUND_MBLIST&#x27;, 16, 1);
+        END;
+
+        --------------------------------------------------------------------
+        -- 4. Increment MBPrefixSequence safely
+        --
+        -- Example:
+        --
+        -- Before:
+        --     MBD | 47
+        --
+        -- After:
+        --     MBD | 48
+        --
+        -- The NEW value (48) is captured into @NextNumber.
+        --
+        -- UPDLOCK + HOLDLOCK prevents concurrent executions from obtaining
+        -- the same sequence number.
+        --------------------------------------------------------------------
+        PRINT &#x27;Updating SBCES.MBPrefixSequence...&#x27;;
+
+        UPDATE seq
+            SET LastNumber = LastNumber + 1
+            OUTPUT inserted.LastNumber
+                INTO @SequenceResult (LastNumber)
+        FROM SBCES.MBPrefixSequence AS seq WITH (UPDLOCK, HOLDLOCK)
+        WHERE seq.PrefixCode = @Prefix;
+
+        IF @@ROWCOUNT = 0
+        BEGIN
+            RAISERROR(&#x27;MB_PREFIX_NOT_FOUND&#x27;, 16, 1);
+        END;
+
+        --------------------------------------------------------------------
+        -- Get the new sequence number
+        --------------------------------------------------------------------
+        SELECT TOP (1)
+            @NextNumber = LastNumber
+        FROM @SequenceResult;
+
+        --------------------------------------------------------------------
+        -- 5. Generate the new MB number
+        --
+        -- Prefix + 6 digit zero-padded sequence
+        --
+        -- Example:
+        --     MBD + 48 = MBD000048
+        --     MBH + 23 = MBH000023
+        --------------------------------------------------------------------
+        SET @viNewMbNumber =
+            @Prefix
+            + RIGHT(
+                &#x27;000000&#x27; + CAST(@NextNumber AS VARCHAR(6)),
+                6
+              );
+
+        PRINT &#x27;  Generated viNewMbNumber = &#x27; + @viNewMbNumber;
+
+        --------------------------------------------------------------------
+        -- Safety check
+        --------------------------------------------------------------------
+        IF LEN(@viNewMbNumber) &gt; 25
+        BEGIN
+            RAISERROR(&#x27;GENERATED_MB_NUMBER_TOO_LONG&#x27;, 16, 1);
+        END;
+
+        --------------------------------------------------------------------
+        -- 6. Copy the main information for the MB estimate (MbList)
+        --------------------------------------------------------------------
+        PRINT &#x27;Inserting into SBCES.MbList...&#x27;;
+
+        INSERT INTO SBCES.MbList
+        (
+            mbNumber,
+            keyword,
+            description,
+            busType,
+            numBusComp,
+            vendorPartNum,
+            buyCode,
+            rebuildCode,
+            coreCode,
+            annualUsage,
+            benchNumber,
+            sampleProvided,
+            recommendation,
+            remanCost,
+            externalCost,
+            buyNewCost,
+            internalCost,
+            sopNumber,
+            coreCost,
+            jobNumber,
+            dateOpened,
+            readManualNewPrice
+        )
+        SELECT
+            @viNewMbNumber,
+            UPPER(ISNULL(@viKeyword, &#x27; &#x27;)),
+            description,
+            busType,
+            numBusComp,
+            vendorPartNum,
+            buyCode,
+            UPPER(ISNULL(@viRebuildNumber, &#x27; &#x27;)),
+            coreCode,
+            annualUsage,
+            benchNumber,
+            sampleProvided,
+            recommendation,
+            remanCost,
+            externalCost,
+            buyNewCost,
+            internalCost,
+            sopNumber,
+            coreCost,
+            jobNumber,
+            GETDATE(),
+            readManualNewPrice
+        FROM SBCES.MbList
+        WHERE mbNumber = @viMbNumber;
+
+        IF @@ROWCOUNT = 0
+        BEGIN
+            RAISERROR(&#x27;NO_DATA_FOUND_MBLIST&#x27;, 16, 1);
+        END;
+
+        PRINT &#x27;  Rows inserted into MbList: &#x27;
+            + CAST(@@ROWCOUNT AS VARCHAR(20));
+
+        --------------------------------------------------------------------
+        -- 7. Add Non Stock Coded Parts
+        --    (NscPartsUsed)
+        --------------------------------------------------------------------
+        PRINT &#x27;Inserting into SBCES.NscPartsUsed...&#x27;;
+
+        INSERT INTO SBCES.NscPartsUsed
+        (
+            origSuppNum,
+            origSupplierName,
+            costCentre,
+            percentUsage,
+            enteredBy,
+            dateEntered,
+            lastModifiedBy,
+            lastModifiedDate,
+            linkCode,
+            qtyReqd,
+            cost,
+            linkType,
+            coreCost,
+            id
+        )
+        SELECT
+            origSuppNum,
+            origSupplierName,
+            costCentre,
+            percentUsage,
+            UPPER(ISNULL(@viEnteredBy, &#x27; &#x27;)),
+            GETDATE(),
+            UPPER(ISNULL(@viEnteredBy, &#x27; &#x27;)),
+            GETDATE(),
+            @viNewMbNumber,
+            qtyReqd,
+            cost,
+            &#x27;MB&#x27;,
+            coreCost,
+            id
+        FROM SBCES.NscPartsUsed
+        WHERE linkCode = @viMbNumber
+          AND linkType = &#x27;MB&#x27;;
+
+        PRINT &#x27;  Rows inserted into NscPartsUsed: &#x27;
+            + CAST(@@ROWCOUNT AS VARCHAR(20));
+
+        --------------------------------------------------------------------
+        -- 8. Add Stock Coded and Rebuilt Parts
+        --    (ScPartsUsed)
+        --------------------------------------------------------------------
+        PRINT &#x27;Inserting into SBCES.ScPartsUsed...&#x27;;
+
+        INSERT INTO SBCES.ScPartsUsed
+        (
+            mmsStockCode,
+            costCentre,
+            percentUsage,
+            EnteredBy,
+            dateEntered,
+            lastModifiedBy,
+            lastModifiedDate,
+            linkCode,
+            qtyReqd,
+            rebPartCost,
+            mmsRebuiltCode,
+            rebuiltPart,
+            linkType,
+            coreCost,
+            mmsCost,
+            oemCost
+        )
+        SELECT
+            mmsStockCode,
+            costCentre,
+            percentUsage,
+            UPPER(ISNULL(@viEnteredBy, &#x27; &#x27;)),
+            GETDATE(),
+            UPPER(ISNULL(@viEnteredBy, &#x27; &#x27;)),
+            GETDATE(),
+            @viNewMbNumber,
+            qtyReqd,
+            rebPartCost,
+            mmsRebuiltCode,
+            rebuiltPart,
+            &#x27;MB&#x27;,
+            coreCost,
+            mmsCost,
+            oemCost
+        FROM SBCES.ScPartsUsed
+        WHERE linkCode = @viMbNumber
+          AND linkType = &#x27;MB&#x27;;
+
+        PRINT &#x27;  Rows inserted into ScPartsUsed: &#x27;
+            + CAST(@@ROWCOUNT AS VARCHAR(20));
+
+        --------------------------------------------------------------------
+        -- 9. Add Labour
+        --    (EmployeeLabour)
+        --------------------------------------------------------------------
+        PRINT &#x27;Inserting into SBCES.EmployeeLabour...&#x27;;
+
+        INSERT INTO SBCES.EmployeeLabour
+        (
+            labourDefn,
+            dateEntered,
+            linkNumber,
+            typeId,
+            costCentre,
+            [task],
+            labourType,
+            usage,
+            hrsReqd,
+            adjHrs,
+            dateRevised,
+            timeAddition,
+            rebuiltPartNum,
+            lastModifiedBy
+        )
+        SELECT
+            labourDefn,
+            GETDATE(),
+            @viNewMbNumber,
+            &#x27;MB&#x27;,
+            costCentre,
+            [task],
+            labourType,
+            usage,
+            hrsReqd,
+            adjHrs,
+            GETDATE(),
+            timeAddition,
+            rebuiltPartNum,
+            UPPER(ISNULL(@viEnteredBy, &#x27; &#x27;))
+        FROM SBCES.EmployeeLabour
+        WHERE linkNumber = @viMbNumber
+          AND typeId = &#x27;MB&#x27;;
+
+        PRINT &#x27;  Rows inserted into EmployeeLabour: &#x27;
+            + CAST(@@ROWCOUNT AS VARCHAR(20));
+
+        --------------------------------------------------------------------
+        -- 10. Add Bus List
+        --     (MbListOfBuses)
+        --------------------------------------------------------------------
+        PRINT &#x27;Inserting into SBCES.MbListOfBuses...&#x27;;
+
+        INSERT INTO SBCES.MbListOfBuses
+        (
+            mbNumber,
+            listId
+        )
+        SELECT
+            @viNewMbNumber,
+            listId
+        FROM SBCES.MbListOfBuses
+        WHERE mbNumber = @viMbNumber;
+
+        PRINT &#x27;  Rows inserted into MbListOfBuses: &#x27;
+            + CAST(@@ROWCOUNT AS VARCHAR(20));
+
+        --------------------------------------------------------------------
+        -- 11. Everything succeeded
+        --
+        -- This commits:
+        --   a) MBPrefixSequence increment
+        --   b) MbList insert
+        --   c) NscPartsUsed inserts
+        --   d) ScPartsUsed inserts
+        --   e) EmployeeLabour inserts
+        --   f) MbListOfBuses inserts
+        --
+        -- If anything failed above, the CATCH block rolls everything back.
+        --------------------------------------------------------------------
+        COMMIT TRAN;
+
+        SET @voRetVal = 0;
+        SET @ret = 0;
+
+        PRINT &#x27;CopyMbEstimate: SUCCESS&#x27;;
+        PRINT &#x27;  Prefix         = &#x27; + @Prefix;
+        PRINT &#x27;  New MB Number  = &#x27; + @viNewMbNumber;
+        PRINT &#x27;  LastNumber     = &#x27; + CAST(@NextNumber AS VARCHAR(20));
+        PRINT &#x27;  voRetVal       = 0&#x27;;
+
+        RETURN @ret;
+    END TRY
+
+    BEGIN CATCH
+
+        --------------------------------------------------------------------
+        -- Roll back the entire operation, including MBPrefixSequence
+        --------------------------------------------------------------------
+        IF XACT_STATE() &lt;&gt; 0
+        BEGIN
+            ROLLBACK TRAN;
+        END;
+
+        DECLARE @errNum INT =
+            ERROR_NUMBER();
+
+        DECLARE @errMsg NVARCHAR(4000) =
+            ERROR_MESSAGE();
+
+        DECLARE @errLine INT =
+            ERROR_LINE();
+
+        DECLARE @errProc NVARCHAR(256) =
+            ERROR_PROCEDURE();
+
+        PRINT &#x27;CopyMbEstimate: ERROR&#x27;;
+        PRINT &#x27;  ErrorNumber   = &#x27; + CAST(@errNum AS VARCHAR(20));
+        PRINT &#x27;  ErrorLine     = &#x27; + CAST(@errLine AS VARCHAR(20));
+        PRINT &#x27;  ErrorProcedure= &#x27; + ISNULL(@errProc, &#x27;&lt;NULL&gt;&#x27;);
+        PRINT &#x27;  ErrorMessage  = &#x27; + ISNULL(@errMsg, &#x27;&lt;NULL&gt;&#x27;);
+
+        --------------------------------------------------------------------
+        -- Map to existing Oracle-style return codes
+        --------------------------------------------------------------------
+        IF @errMsg LIKE &#x27;NO_DATA_FOUND_MBLIST%&#x27;
+        BEGIN
+            SET @voRetVal = -146;
+            SET @ret = -1;
+        END
+        ELSE IF @errMsg LIKE &#x27;MB_PREFIX_NOT_FOUND%&#x27;
+        BEGIN
+            SET @voRetVal = -149;
+            SET @ret = -1;
+        END
+        ELSE IF @errMsg LIKE &#x27;SOURCE_MB_NUMBER_REQUIRED%&#x27;
+        BEGIN
+            SET @voRetVal = -150;
+            SET @ret = -1;
+        END
+        ELSE IF @errMsg LIKE &#x27;INVALID_MB_NUMBER_PREFIX%&#x27;
+        BEGIN
+            SET @voRetVal = -151;
+            SET @ret = -1;
+        END
+        ELSE IF @errMsg LIKE &#x27;GENERATED_MB_NUMBER_TOO_LONG%&#x27;
+        BEGIN
+            SET @voRetVal = -152;
+            SET @ret = -1;
+        END
+        ELSE IF @errNum IN (2601, 2627)
+        BEGIN
+            -- Duplicate key / unique index
+            SET @voRetVal = -147;
+            SET @ret = -1;
+        END
+        ELSE
+        BEGIN
+            -- OTHERS
+            SET @voRetVal = -148;
+            SET @ret = -1;
+        END;
+
+        PRINT &#x27;CopyMbEstimate: FAILURE&#x27;;
+        PRINT &#x27;  voRetVal = &#x27; + CAST(@voRetVal AS VARCHAR(20));
+
+        RETURN @ret;
+    END CATCH;
+END;
+GO
+</pre>
+<h3>2b. Roll back the cost settings objects</h3>
+<div class="lbl">MvB_CostSettings_Rollback_SQL_Only.sql<button onclick="cp('rb',this)">Copy</button></div><pre id="rb">/* ============================================================================
+   MvB_CostSettings_Rollback_SQL_Only.sql
+   Removes everything the install script created, and nothing else:
+     trigger  SBCES.TR_MbList_SnapshotCostRates
+     functions SBCES.fnEstimateCostSettings, SBCES.fnGlobalCostRates
+     6 default constraints and 11 columns on SBCES.MbList
+   No existing column or row of SBCES.MbList is changed. The saved rates and
+   flags are lost (the rates were copies of the Settings values of install day).
+   Run on the same database the install was run on. Back up SBCES.MbList first
+   if you may want the saved values again.
+   ============================================================================ */
+
+/* ---- 0. GUARDS: stop if the app or the copy procedure already use the objects */
+IF EXISTS (SELECT 1 FROM sys.sql_modules m
+           WHERE OBJECT_NAME(m.object_id) NOT IN (&#x27;fnEstimateCostSettings&#x27;,&#x27;fnGlobalCostRates&#x27;,&#x27;TR_MbList_SnapshotCostRates&#x27;)
+             AND (m.definition LIKE &#x27;%IncludeTax%&#x27; OR m.definition LIKE &#x27;%fnEstimateCostSettings%&#x27; OR m.definition LIKE &#x27;%SavedTaxRate%&#x27;))
+BEGIN
+    SELECT OBJECT_SCHEMA_NAME(m.object_id) + &#x27;.&#x27; + OBJECT_NAME(m.object_id) AS StillUsesTheFeature
+    FROM   sys.sql_modules m
+    WHERE  OBJECT_NAME(m.object_id) NOT IN (&#x27;fnEstimateCostSettings&#x27;,&#x27;fnGlobalCostRates&#x27;,&#x27;TR_MbList_SnapshotCostRates&#x27;)
+      AND (m.definition LIKE &#x27;%IncludeTax%&#x27; OR m.definition LIKE &#x27;%fnEstimateCostSettings%&#x27; OR m.definition LIKE &#x27;%SavedTaxRate%&#x27;);
+    RAISERROR(&#x27;A database object still uses the feature (listed above, e.g. CopyMbEstimate). Revert it first.&#x27;, 16, 1);
+    SET NOEXEC ON;
+END
+GO
+-- Before: what you are about to remove
+SELECT COUNT(*) AS ColumnsFound
+FROM   sys.columns
+WHERE  object_id = OBJECT_ID(&#x27;SBCES.MbList&#x27;)
+  AND  name IN (&#x27;IncludeTax&#x27;,&#x27;IncludeFringe&#x27;,&#x27;IncludeBenefit&#x27;,&#x27;IncludeOverhead&#x27;,&#x27;IncludeNpa&#x27;,
+                &#x27;SavedTaxRate&#x27;,&#x27;SavedFringeRate&#x27;,&#x27;SavedBenefitRate&#x27;,&#x27;SavedOverheadRate&#x27;,&#x27;SavedNpaRate&#x27;,&#x27;CostSettingsVer&#x27;);   -- 11
+GO
+
+/* ---- 1. Trigger and functions --------------------------------------------- */
+DROP TRIGGER  IF EXISTS [SBCES].[TR_MbList_SnapshotCostRates];
+GO
+DROP FUNCTION IF EXISTS [SBCES].[fnEstimateCostSettings];
+DROP FUNCTION IF EXISTS [SBCES].[fnGlobalCostRates];
+GO
+
+/* ---- 2. Constraints, then columns ------------------------------------------ */
+ALTER TABLE [SBCES].[MbList] DROP CONSTRAINT
+    [DF_MbList_IncludeTax], [DF_MbList_IncludeFringe], [DF_MbList_IncludeBenefit],
+    [DF_MbList_IncludeOverhead], [DF_MbList_IncludeNpa], [DF_MbList_CostSettingsVer];
+GO
+ALTER TABLE [SBCES].[MbList] DROP COLUMN
+    [IncludeTax], [IncludeFringe], [IncludeBenefit], [IncludeOverhead], [IncludeNpa],
+    [SavedTaxRate], [SavedFringeRate], [SavedBenefitRate], [SavedOverheadRate], [SavedNpaRate], [CostSettingsVer];
+GO
+SET NOEXEC OFF;
+GO
+
+/* ---- 3. CHECK (expect 0 / 0 / 0) ------------------------------------------ */
+SELECT
+  (SELECT COUNT(*) FROM sys.columns
+    WHERE object_id = OBJECT_ID(&#x27;SBCES.MbList&#x27;)
+      AND name IN (&#x27;IncludeTax&#x27;,&#x27;IncludeFringe&#x27;,&#x27;IncludeBenefit&#x27;,&#x27;IncludeOverhead&#x27;,&#x27;IncludeNpa&#x27;,
+                   &#x27;SavedTaxRate&#x27;,&#x27;SavedFringeRate&#x27;,&#x27;SavedBenefitRate&#x27;,&#x27;SavedOverheadRate&#x27;,&#x27;SavedNpaRate&#x27;,&#x27;CostSettingsVer&#x27;)) AS ColumnsLeft,
+  (SELECT COUNT(*) FROM sys.objects WHERE name IN (&#x27;fnEstimateCostSettings&#x27;,&#x27;fnGlobalCostRates&#x27;)) AS FunctionsLeft,
+  (SELECT COUNT(*) FROM sys.triggers WHERE name = &#x27;TR_MbList_SnapshotCostRates&#x27;) AS TriggersLeft;
+GO
+</pre>
+<h3>After the rollback</h3>
+<ul><li>Run the CHECK query at the end of the script: ColumnsLeft = 0, FunctionsLeft = 0, TriggersLeft = 0.</li>
+<li>To continue with the minimal pack, run <code>MvB_Minimal_Install.sql</code> next.</li></ul><script>function cp(id,btn){var t=document.getElementById(id).textContent;var done=function(){btn.textContent='Copied';btn.className='ok';setTimeout(function(){btn.textContent='Copy';btn.className='';},1500);};
+if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done,function(){fb(t,done)});}else{fb(t,done);}}
+function fb(t,done){var a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();try{document.execCommand('copy');done();}catch(x){}document.body.removeChild(a);}</script></body></html>
